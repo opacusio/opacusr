@@ -90,15 +90,25 @@ impl TermSession {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+        // Hoisted so the pump thread can answer ConPTY's cursor-position
+        // negotiation (see answer_conpty_cpr).
+        let writer = Arc::new(Mutex::new(writer));
+
         // Blocking PTY → session pump on a dedicated thread.
         let done2 = done.clone();
+        #[cfg(target_os = "windows")]
+        let writer2 = writer.clone();
         std::thread::spawn(move || {
             let mut reader = reader;
             let mut buf = [0u8; 8192];
+            #[cfg(target_os = "windows")]
+            let mut tail: Vec<u8> = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        #[cfg(target_os = "windows")]
+                        answer_conpty_cpr(&buf[..n], &mut tail, &writer2);
                         if tx
                             .send(TermData {
                                 id,
@@ -118,7 +128,7 @@ impl TermSession {
         let sess = Self {
             id,
             shell: shell.clone(),
-            writer: Arc::new(Mutex::new(writer)),
+            writer,
             master: Arc::new(Mutex::new(Some(pair.master))),
             child: Arc::new(Mutex::new(Some(child))),
             done,
@@ -166,4 +176,38 @@ impl TermSession {
     pub fn is_done(&self) -> bool {
         self.done.load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// ConPTY with `PSUEDOCONSOLE_INHERIT_CURSOR` (portable-pty ≥ 0.9 hardcodes
+/// the flag) asks the CALLING process for the parent console's cursor
+/// position right after CreatePseudoConsole: the request `ESC[6n` is written
+/// to the PTY output and the child stays parked until a CPR answer
+/// (`ESC[<row>;<col>R`) is written back on the PTY input — with no answer the
+/// shell never produces a byte (CI: the e2e marker never appears). The agent
+/// is the local terminal for this negotiation, so it answers top-left
+/// (`ESC[1;1R`); the request itself is NOT suppressed — the viewer still
+/// sees it and may answer for its own rendering. Unix is deliberately
+/// excluded: there a shell asking `ESC[6n` (zsh prompt-column tricks) must
+/// be answered by the viewer, not by us with a fake position.
+#[cfg(target_os = "windows")]
+fn answer_conpty_cpr(
+    chunk: &[u8],
+    tail: &mut Vec<u8>,
+    writer: &Mutex<Box<dyn std::io::Write + Send>>,
+) {
+    // The DSR pattern is 4 bytes; carry a small tail across read()
+    // boundaries so a request straddling two chunks is still seen.
+    let mut hay = std::mem::take(tail);
+    hay.extend_from_slice(chunk);
+    let needle: &[u8] = b"\x1b[6n";
+    let mut idx = 0;
+    while let Some(pos) = hay[idx..].windows(needle.len()).position(|w| w == needle) {
+        let mut w = writer.lock().unwrap();
+        let _ = w.write_all(b"\x1b[1;1R");
+        let _ = w.flush();
+        drop(w);
+        idx += pos + needle.len();
+    }
+    let keep = hay.len().saturating_sub(needle.len() - 1);
+    *tail = hay.split_off(keep);
 }
