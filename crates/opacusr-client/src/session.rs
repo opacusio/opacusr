@@ -81,12 +81,12 @@ pub enum Command {
     /// Request the host to start/stop audio streaming.
     Audio(bool),
     /// Viewer-local audio gain 0.0..=1.0 — applied in the playback
-    /// callback client-side, no wire traffic.
-    #[cfg(feature = "audio")]
+    /// callback client-side, no wire traffic. Accepted (and no-oped) on
+    /// builds without the audio feature.
     AudioVolume(f32),
     /// Viewer-local mute — applied in the playback callback client-side,
-    /// no wire traffic.
-    #[cfg(feature = "audio")]
+    /// no wire traffic. Accepted (and no-oped) on builds without the
+    /// audio feature.
     AudioMute(bool),
     Quality {
         fps: u8,
@@ -468,10 +468,10 @@ pub struct SessionClient {
     #[cfg(feature = "audio")]
     player: Option<crate::audio::AudioPlayer>,
     /// Pending viewer-side audio gain/mute — kept even before the player
-    /// exists, so the first frames start at the chosen level.
-    #[cfg(feature = "audio")]
+    /// exists, so the first frames start at the chosen level. Plain data
+    /// (no audio-module types) so android/ios builds without the audio
+    /// feature keep the command round-trip intact.
     audio_volume: f32,
-    #[cfg(feature = "audio")]
     audio_muted: bool,
     /// Frames received since the last `LinkStats` report (for recv_fps).
     frames_since_stats: u32,
@@ -781,9 +781,7 @@ impl SessionClient {
             clip_chunks: ChunkAssembler::default(),
             #[cfg(feature = "audio")]
             player: None,
-            #[cfg(feature = "audio")]
             audio_volume: 1.0,
-            #[cfg(feature = "audio")]
             audio_muted: false,
             frames_since_stats: 0,
             stats_started: Instant::now(),
@@ -1042,21 +1040,29 @@ impl SessionClient {
                 return Ok(true); // no wire message — pure client-side state
             }
             Command::Audio(on) => Message::AudioControl(message::AudioControl { enable: on }),
-            #[cfg(feature = "audio")]
             Command::AudioVolume(v) => {
                 // No wire message — viewer-local gain, applied client-side.
                 self.audio_volume = v.clamp(0.0, 1.0);
+                #[cfg(feature = "audio")]
                 if let Some(p) = &self.player {
                     p.set_volume(self.audio_volume);
                 }
+                #[cfg(not(feature = "audio"))]
+                {
+                    let _ = self.audio_volume;
+                }
                 return Ok(true);
             }
-            #[cfg(feature = "audio")]
             Command::AudioMute(m) => {
                 // No wire message — viewer-local mute, applied client-side.
                 self.audio_muted = m;
+                #[cfg(feature = "audio")]
                 if let Some(p) = &self.player {
                     p.set_muted(m);
+                }
+                #[cfg(not(feature = "audio"))]
+                {
+                    let _ = self.audio_muted;
                 }
                 return Ok(true);
             }

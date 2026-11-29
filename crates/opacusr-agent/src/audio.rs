@@ -31,7 +31,7 @@ pub use opacusr_proto::audio::{BITRATE, FRAME_MS};
 // that sit inside `wasapi_loopback_loop`.
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
-    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
@@ -242,7 +242,7 @@ fn resolve_render_device(
     device_sub: &str,
 ) -> Result<IMMDevice, String> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+    use windows::Win32::Media::Audio::{eConsole, eRender, DEVICE_STATE_ACTIVE};
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::STGM_READ;
     use windows::Win32::System::Variant::VT_LPWSTR;
