@@ -37,7 +37,8 @@ pub fn acquire() -> bool {
         .chain(std::iter::once(0))
         .collect();
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
-    if handle == 0 {
+    // windows-sys 0.61: HANDLE is *mut c_void (0.52 used isize).
+    if handle.is_null() {
         // Cannot even create the guard (never observed in practice):
         // fail open — a working app beats a strict guard.
         tracing::warn!(target: "opacusr", "single-instance mutex unavailable: {}", unsafe {
@@ -59,7 +60,7 @@ pub fn acquire() -> bool {
         .chain(std::iter::once(0))
         .collect();
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) };
-    if event == 0 {
+    if event.is_null() {
         // The guard still works (duplicates exit); only the «activate the
         // running window» nicety is missing.
         tracing::warn!(target: "opacusr", "single-instance show event unavailable");
@@ -102,7 +103,7 @@ pub fn signal_show() {
         .collect();
     for _ in 0..10 {
         let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
-        if event != 0 {
+        if !event.is_null() {
             unsafe {
                 SetEvent(event);
                 CloseHandle(event);

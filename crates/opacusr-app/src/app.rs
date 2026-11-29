@@ -1944,7 +1944,9 @@ fn apply_native_chrome(frame: &eframe::Frame) {
     let RawWindowHandle::Win32(win) = handle.as_raw() else {
         return;
     };
-    let hwnd: windows_sys::Win32::Foundation::HWND = win.hwnd.get();
+    // windows-sys 0.61: HWND is *mut c_void; raw-window-handle 0.6
+    // still carries it as NonZeroIsize, so a cast is required.
+    let hwnd = win.hwnd.get() as windows_sys::Win32::Foundation::HWND;
     let colorref = |c: egui::Color32| c.r() as u32 | ((c.g() as u32) << 8) | ((c.b() as u32) << 16);
     let caption = colorref(crate::theme::BG);
     let border = colorref(crate::theme::CARD_STROKE);
@@ -1953,10 +1955,16 @@ fn apply_native_chrome(frame: &eframe::Frame) {
     unsafe {
         use windows_sys::Win32::Graphics::Dwm::{
             DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
         };
-        // DWMWA_USE_IMMERSIVE_DARK_MODE (20) is not exported by
-        // windows-sys 0.52 — the value is a stable documented constant.
-        DwmSetWindowAttribute(hwnd, 20u32, &dark as *const _ as *const std::ffi::c_void, 4);
+        // windows-sys 0.61 exports DWMWA_USE_IMMERSIVE_DARK_MODE (the
+        // 0.52-era code passed the raw documented value 20 by hand).
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark as *const _ as *const std::ffi::c_void,
+            4,
+        );
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR as u32,
