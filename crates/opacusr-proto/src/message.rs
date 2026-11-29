@@ -615,6 +615,16 @@ pub enum Message {
     // --- chunked clipboard ---
     ClipboardBegin(ClipboardBegin),
     ClipboardChunk(ClipboardChunk),
+
+    // --- session UX (proto v10; appended last so bincode discriminants
+    // of every earlier variant stay stable) ---
+    /// Host → viewer: host-side pipeline snapshot (encode/capture wall
+    /// time, current target fps) for the session stats panel.
+    HostStats(HostStats),
+    /// Viewer → host: `true` = hand quality control back to the adaptive
+    /// controller (the «Авто» preset undoes a previous manual setting);
+    /// `false` = disable it again. The host answers with `QualityTier`.
+    AdaptiveQuality(bool),
 }
 
 /// Host → viewer: the adaptive-quality controller's current state.
@@ -630,6 +640,22 @@ pub struct QualityTier {
     pub jpeg_quality: u8,
     pub scale_percent: u16,
     pub enabled: bool,
+}
+
+/// Host → viewer: periodic snapshot of the HOST-side streaming pipeline
+/// (every 5 s). `encode_ms`/`capture_ms` are EWMAs of the wall time one
+/// capture → encode round takes — the numbers the session stats panel
+/// shows as «Кодирование» — and `target_fps` is the fps the host is
+/// actually ticking at (after adaptive tiers and manual presets), which
+/// the panel compares against the received fps.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct HostStats {
+    /// EWMA of one `encoder.encode()` call, milliseconds.
+    pub encode_ms: u32,
+    /// EWMA of one `capture.capture()` call, milliseconds.
+    pub capture_ms: u32,
+    /// fps the host's stream ticker runs at right now.
+    pub target_fps: u8,
 }
 
 impl Message {

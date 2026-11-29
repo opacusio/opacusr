@@ -125,6 +125,22 @@ impl AdaptiveQuality {
         }
     }
 
+    /// The viewer asked for the controller back («Авто» preset after a
+    /// manual setting): clear the manual override and reset the
+    /// hysteresis so the next report re-evaluates the tier from scratch.
+    /// Returns `true` when the controller is live again; `false` when the
+    /// host config disabled adaptation for this session — there is
+    /// nothing to hand back, and the caller must tell the viewer.
+    pub fn re_enable(&mut self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.disabled_reason = None;
+        self.candidate = None;
+        self.confirmations = 0;
+        true
+    }
+
     /// Parameters for the current tier (also the initial state).
     pub fn params(&self) -> StreamParams {
         self.tier_params(self.tier)
@@ -290,6 +306,61 @@ mod tests {
         c.manual_override();
         assert!(!c.is_enabled());
         assert!(c.on_link_stats(300, 10, 0).is_none());
+        assert_eq!(c.tier(), 0);
+    }
+
+    #[test]
+    fn re_enable_hands_control_back_after_manual_override() {
+        let mut c = controller();
+        c.manual_override();
+        assert!(!c.is_enabled());
+        // A degraded reading while disabled is ignored…
+        assert!(c.on_link_stats(300, 10, 0).is_none());
+        // …the «Авто» preset revives the controller…
+        assert!(c.re_enable());
+        assert!(c.is_enabled());
+        // …and the SAME degraded reading now applies (degrade = one
+        // report, no stale hysteresis from the disabled period).
+        let p = c.on_link_stats(300, 10, 0);
+        assert_eq!(c.tier(), 3);
+        assert_eq!(p.map(|p| p.fps), Some(8));
+    }
+
+    #[test]
+    fn re_enable_resets_pending_upgrade_hysteresis() {
+        let mut c = controller();
+        c.on_link_stats(300, 10, 0); // degrade to tier 3
+        c.on_link_stats(20, 15, 0); // good #1 pending
+        c.re_enable(); // the viewer flips a preset mid-hysteresis
+        c.on_link_stats(20, 15, 0);
+        c.on_link_stats(20, 15, 0);
+        // Upgrade confirmation counter was cleared by re_enable: the
+        // third good report after it completes the upgrade.
+        let p = c.on_link_stats(20, 15, 0);
+        assert_eq!(c.tier(), 0);
+        assert!(p.is_some());
+    }
+
+    #[test]
+    fn re_enable_is_a_noop_when_host_config_disabled_adaptation() {
+        let mut c = AdaptiveQuality::new(false, 30, 80, 100);
+        assert!(!c.re_enable());
+        assert!(!c.is_enabled());
+        assert!(c.on_link_stats(300, 10, 0).is_none());
+    }
+
+    #[test]
+    fn re_enable_when_already_live_still_resets_hysteresis() {
+        let mut c = controller();
+        c.on_link_stats(300, 10, 0); // tier 3
+        c.on_link_stats(20, 15, 0); // good #1 pending
+                                    // The viewer sends AdaptiveQuality(true) while the controller
+                                    // was never disabled — legal (preset click on a fresh session).
+        assert!(c.re_enable());
+        assert!(c.is_enabled());
+        c.on_link_stats(20, 15, 0);
+        c.on_link_stats(20, 15, 0);
+        assert!(c.on_link_stats(20, 15, 0).is_some());
         assert_eq!(c.tier(), 0);
     }
 

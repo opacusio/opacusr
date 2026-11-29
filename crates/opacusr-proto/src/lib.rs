@@ -52,7 +52,13 @@ pub use signal::*;
 /// bincode 2.x `config::standard()` (varint integers, same serde types).
 /// The byte format is not backwards compatible — pre-0.11 peers fail the
 /// version check before any payload is decoded.
-pub const PROTO_VERSION: u32 = 9;
+///
+/// v10 (0.19.0 WIP, M1 «Session UX»): two new messages — `HostStats`
+/// (host → viewer: EWMA of the encoder's and capture's wall time plus the
+/// fps the host is currently streaming at, for the session stats panel)
+/// and `AdaptiveQuality` (viewer → host: hand streaming quality back to
+/// the adaptive controller after a manual preset, or disable it).
+pub const PROTO_VERSION: u32 = 10;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";

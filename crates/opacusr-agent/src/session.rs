@@ -478,6 +478,12 @@ async fn run_session(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clip_ticker = tokio::time::interval(std::time::Duration::from_millis(1000));
     clip_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Host-side pipeline snapshot for the viewer's stats panel (proto
+    // v10): encode/capture wall-time EWMAs + the fps we tick at.
+    let mut stats_ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+    stats_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut encode_ms = 0.0_f32;
+    let mut capture_ms = 0.0_f32;
 
     #[allow(unused_assignments)]
     let mut reason = String::from("session ended");
@@ -533,15 +539,19 @@ async fn run_session(
                     }
                 }
 
+                let t_capture = std::time::Instant::now();
                 match capture.capture() {
                     Ok(frame) => {
+                        capture_ms = ewma_ms(capture_ms, t_capture.elapsed().as_millis() as f32);
                         cur_w = frame.width;
                         cur_h = frame.height;
                         let frame = if scale < 100 {
                             resize_nearest(&frame, frame.width * scale as u32 / 100, frame.height * scale as u32 / 100)
                         } else { frame };
+                        let t_encode = std::time::Instant::now();
                         match encoder.encode(&frame, quality) {
                             Ok(data) => {
+                                encode_ms = ewma_ms(encode_ms, t_encode.elapsed().as_millis() as f32);
                                 seq += 1;
                                 let still_on = recorder
                                     .as_mut()
@@ -576,6 +586,18 @@ async fn run_session(
                     }
                     Err(e) => { let _ = events.send(HostEvent::Notice(format!("capture: {e}"))); }
                 }
+            }
+            // Periodic host-side pipeline snapshot (proto v10): the
+            // viewer's stats panel shows how heavy capture+encode are on
+            // the host and what fps the stream is actually targeting.
+            _ = stats_ticker.tick() => {
+                session
+                    .send_msg(&Message::HostStats(message::HostStats {
+                        encode_ms: encode_ms.round().clamp(0.0, u32::MAX as f32) as u32,
+                        capture_ms: capture_ms.round().clamp(0.0, u32::MAX as f32) as u32,
+                        target_fps: fps,
+                    }))
+                    .await?;
             }
             _ = clip_ticker.tick() => {
                 if last_inbound.elapsed() > std::time::Duration::from_secs(60) {
@@ -815,6 +837,68 @@ async fn run_session(
                                     jpeg_quality: quality,
                                     scale_percent: scale,
                                     enabled: true,
+                                }))
+                                .await?;
+                        }
+                    }
+                    Message::AdaptiveQuality(on) => {
+                        // The «Авто» preset (true): hand control back to the
+                        // controller after a manual setting and jump straight
+                        // to the CURRENT tier's parameters — the next LinkStats
+                        // (up to 5 s away) must not keep the manual shape on
+                        // the wire while the UI already shows «Авто».
+                        if on {
+                            if adaptive.re_enable() {
+                                let p = adaptive.params();
+                                let old_fps = fps;
+                                fps = p.fps.max(1);
+                                quality = p.jpeg_quality;
+                                scale = p.scale_percent;
+                                if fps != old_fps {
+                                    ticker = tokio::time::interval(std::time::Duration::from_millis(
+                                        1000 / fps as u64,
+                                    ));
+                                    ticker.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Skip,
+                                    );
+                                }
+                                tracing::debug!(target: "opacusr",
+                                    "adaptive re-enabled by viewer → tier {} fps {fps} quality {quality} scale {scale}%",
+                                    adaptive.tier());
+                                session
+                                    .send_msg(&Message::QualityTier(message::QualityTier {
+                                        tier: adaptive.tier() as u8,
+                                        fps,
+                                        jpeg_quality: quality,
+                                        scale_percent: scale,
+                                        enabled: true,
+                                    }))
+                                    .await?;
+                            } else {
+                                // The host config disabled adaptation for this
+                                // session: confirm the disabled state so the
+                                // viewer UI reverts the preset instead of
+                                // waiting for a tier that never comes.
+                                session
+                                    .send_msg(&Message::QualityTier(message::QualityTier {
+                                        tier: 0,
+                                        fps,
+                                        jpeg_quality: quality,
+                                        scale_percent: scale,
+                                        enabled: false,
+                                    }))
+                                    .await?;
+                            }
+                        } else {
+                            // «Авто» off — same contract as a manual QualitySet.
+                            adaptive.manual_override();
+                            session
+                                .send_msg(&Message::QualityTier(message::QualityTier {
+                                    tier: 0,
+                                    fps,
+                                    jpeg_quality: quality,
+                                    scale_percent: scale,
+                                    enabled: false,
                                 }))
                                 .await?;
                         }
@@ -1109,6 +1193,19 @@ fn rescale(x: u32, y: u32, aw: u32, ah: u32, cw: u32, ch: u32) -> (u32, u32) {
         ((x as u64 * cw as u64) / aw as u64) as u32,
         ((y as u64 * ch as u64) / ah as u64) as u32,
     )
+}
+
+/// EWMA of a millisecond timing sample (α = 1/8): smooths the per-frame
+/// encode/capture wall time enough to report stable numbers in
+/// `HostStats` without reacting to single hiccups. The first sample
+/// initializes the average (acc starts at 0, but a genuine 0 ms sample
+/// just keeps it there).
+fn ewma_ms(acc: f32, sample: f32) -> f32 {
+    if acc <= 0.0 {
+        sample
+    } else {
+        acc + (sample - acc) / 8.0
+    }
 }
 
 fn set_clipboard(text: &str) {

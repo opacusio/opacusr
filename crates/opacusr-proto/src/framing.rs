@@ -240,4 +240,36 @@ mod tests {
             .0;
         assert_eq!(back.counter, 5);
     }
+
+    /// The proto-v10 session-UX messages survive a full encode → frame →
+    /// decode hop (the discrimiants are appended last, so every earlier
+    /// variant must decode identically too).
+    #[test]
+    fn session_ux_messages_round_trip() {
+        for msg in [
+            Message::HostStats(HostStats {
+                encode_ms: 12,
+                capture_ms: 4,
+                target_fps: 24,
+            }),
+            Message::AdaptiveQuality(true),
+            Message::AdaptiveQuality(false),
+        ] {
+            let frame = encode_message(&msg).unwrap();
+            let dbg = format!("{msg:?}");
+            let (back, read) =
+                bincode::serde::decode_from_slice::<Message, _>(&frame, bincode_config()).unwrap();
+            assert_eq!(read, frame.len(), "an exact slice is consumed fully");
+            match (msg, back) {
+                (Message::HostStats(a), Message::HostStats(b)) => {
+                    assert_eq!(
+                        (a.encode_ms, a.capture_ms, a.target_fps),
+                        (b.encode_ms, b.capture_ms, b.target_fps)
+                    );
+                }
+                (Message::AdaptiveQuality(a), Message::AdaptiveQuality(b)) => assert_eq!(a, b),
+                _ => panic!("session-UX message mangled on the wire: {dbg}"),
+            }
+        }
+    }
 }

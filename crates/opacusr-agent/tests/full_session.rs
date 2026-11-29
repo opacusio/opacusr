@@ -1097,7 +1097,12 @@ async fn adaptive_tier_and_chunked_clipboard_over_tcp() {
                 Message::QualityTier(t) => {
                     return (t.tier, t.fps, t.jpeg_quality, t.scale_percent, t.enabled)
                 }
-                Message::VideoFrame(_) | Message::CursorShape(_) | Message::CursorPos(_) => {}
+                // HostStats (proto v10) rides the same wire every 5 s — it is not
+                // part of the tier protocol under test here.
+                Message::VideoFrame(_)
+                | Message::CursorShape(_)
+                | Message::CursorPos(_)
+                | Message::HostStats(_) => {}
                 other => panic!("expected QualityTier, got {other:?}"),
             }
         }
@@ -1173,7 +1178,12 @@ async fn adaptive_tier_and_chunked_clipboard_over_tcp() {
                 Message::QualityTier(_) => {
                     panic!("controller must stay disabled after a manual override")
                 }
-                Message::VideoFrame(_) | Message::CursorShape(_) | Message::CursorPos(_) => {}
+                // HostStats (proto v10) rides the same wire every 5 s — it is not
+                // part of the tier protocol under test here.
+                Message::VideoFrame(_)
+                | Message::CursorShape(_)
+                | Message::CursorPos(_)
+                | Message::HostStats(_) => {}
                 _ => {}
             }
         }

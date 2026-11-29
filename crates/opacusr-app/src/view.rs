@@ -92,7 +92,7 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
     // button and view-only badge. Without them a fullscreen phone user
     // could not type or press Ctrl at all.
     if s.fullscreen {
-        fullscreen_overlays(ctx, s, &mut overlay);
+        fullscreen_overlays(ctx, s, cfg, &mut overlay);
     }
 }
 
@@ -103,7 +103,6 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
 /// call menu.
 #[cfg(target_os = "android")]
 fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConfig) {
-    let _ = cfg;
     ui.horizontal_wrapped(|ui| {
         ui.style_mut().spacing.button_padding = egui::vec2(8.0, 3.0);
         if s.view_only {
@@ -129,7 +128,7 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
             crate::android_sysui::set_keyboard(s.soft_keyboard_on);
         }
         if ui.button("⛶").on_hover_text("Во весь экран").clicked() {
-            set_chromeless(s, true);
+            set_chromeless(ui.ctx(), s, true);
         }
         // The call menu — chat, files, terminal, stats, tunnels, the
         // control-keys strip and session controls.
@@ -191,6 +190,10 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
                     let _ = s.commands.send(Command::AudioMute(s.audio_muted));
                 }
             }
+            ui.separator();
+            // Quality presets: the desktop toolbar's sliders do not fit
+            // a phone row — touch taps named buttons instead.
+            preset_buttons(ui, s, cfg);
             if ui.button("🖨 Печать кадра").clicked() {
                 print_current_frame(s);
             }
@@ -285,12 +288,33 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
             let _ = s.commands.send(Command::AudioMute(s.audio_muted));
         }
         ui.separator();
-        // Quality sliders need desktop screen estate: on a phone
-        // they filled the wrapped toolbar and pushed the real
-        // controls off-screen; the adaptive tier badge below still
-        // reports what the host streams at.
+        // Quality: named presets first (the common case), the raw
+        // sliders stay for fine-tuning — moving one flips the combo to
+        // «Своя». Both need desktop screen estate: on a phone the row
+        // would push the real controls off-screen; the Android call menu
+        // carries the preset buttons instead (see below).
         #[cfg(not(target_os = "android"))]
         {
+            egui::ComboBox::from_id_salt("quality_preset")
+                .selected_text(quality_source_label(s))
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            s.quality_adaptive || s.quality_params.is_none(),
+                            "Авто",
+                        )
+                        .clicked()
+                    {
+                        apply_quality_auto(s);
+                    }
+                    for (i, (label, ..)) in QUALITY_PRESETS.iter().enumerate() {
+                        let active = !s.quality_adaptive && s.quality_preset == Some(i);
+                        if ui.selectable_label(active, *label).clicked() {
+                            apply_quality_preset(s, cfg, i);
+                        }
+                    }
+                });
             let mut fps = cfg.fps as f32;
             let mut q = cfg.jpeg_quality as f32;
             let mut sc = cfg.scale_percent as f32;
@@ -305,6 +329,8 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
                 .add(egui::Slider::new(&mut sc, 25.0..=100.0).text("scale %"))
                 .changed();
             if changed {
+                // Hand-tuned values: no preset matches anymore.
+                s.quality_preset = None;
                 cfg.fps = fps as u8;
                 cfg.jpeg_quality = q as u8;
                 cfg.scale_percent = sc as u16;
@@ -364,12 +390,14 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
         }
         // Chrome-less fullscreen: hide toolbar + sidebar so the
         // remote view fills the window (Android: system bars too).
+        // Desktop: this ALSO makes the window native-fullscreen — one
+        // switch with F11, no windowed «chrome-less» in-between.
         if ui
             .button("⛶")
             .on_hover_text("Во весь экран (F11 / ⛶ — вернуться)")
             .clicked()
         {
-            set_chromeless(s, true);
+            set_chromeless(ui.ctx(), s, true);
         }
         // Disconnect — lives here since the desktop lost its egui top
         // bar (the native title row is the only header now); the flag
@@ -396,7 +424,12 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
 /// Every surface's rect is pushed into `overlay` so the input layer
 /// refuses touches that start on them (raw touches bypass egui's
 /// widget hit-testing).
-fn fullscreen_overlays(ctx: &Context, s: &mut SessionHandle, overlay: &mut Vec<egui::Rect>) {
+fn fullscreen_overlays(
+    ctx: &Context,
+    s: &mut SessionHandle,
+    cfg: &mut AgentConfig,
+    overlay: &mut Vec<egui::Rect>,
+) {
     let mut badge_rect = egui::Rect::NOTHING;
     egui::Area::new(egui::Id::new("session_fs_badge"))
         .anchor(egui::Align2::LEFT_TOP, [8.0, 8.0])
@@ -423,7 +456,7 @@ fn fullscreen_overlays(ctx: &Context, s: &mut SessionHandle, overlay: &mut Vec<e
                 .on_hover_text("Выйти из полноэкранного режима (F11)")
                 .clicked()
             {
-                set_chromeless(s, false);
+                set_chromeless(ui.ctx(), s, false);
             }
             exit_rect = ui.min_rect();
         });
@@ -482,6 +515,11 @@ fn fullscreen_overlays(ctx: &Context, s: &mut SessionHandle, overlay: &mut Vec<e
                             s.paused = !s.paused;
                             let _ = s.commands.send(Command::Pause(s.paused));
                         }
+                        ui.separator();
+                        // Quality presets — the fullscreen user has no
+                        // toolbar; the quickbar menu is the only place.
+                        preset_buttons(ui, s, cfg);
+                        ui.separator();
                         for (label, flag) in [
                             ("⌨ Клавиши (Ctrl/F1/…)", &mut s.panel_keys),
                             ("💬 Чат", &mut s.panel_chat),
@@ -504,19 +542,104 @@ fn fullscreen_overlays(ctx: &Context, s: &mut SessionHandle, overlay: &mut Vec<e
     overlay.push(bar_rect);
 }
 
-/// Toggle the chrome-less viewer mode. On Android this also hides the
-/// system bars (sticky immersive); leaving the mode hides the soft
-/// keyboard along with everything else.
-fn set_chromeless(s: &mut SessionHandle, on: bool) {
+/// Toggle the chrome-less viewer mode — the ONE fullscreen switch every
+/// entry point goes through (⛶ toolbar button, ⛶ floating exit button,
+/// F11): chrome-less layout + real OS fullscreen on desktop (they used
+/// to diverge — the ⛶ button only hid the egui chrome and left the
+/// window windowed, so «во весь экран» wasn't actually fullscreen) +
+/// sticky-immersive system bars on Android. Leaving the mode hides the
+/// soft keyboard along with everything else.
+pub(crate) fn set_chromeless(ctx: &Context, s: &mut SessionHandle, on: bool) {
     if s.fullscreen == on {
         return;
     }
     s.fullscreen = on;
+    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     if !on && s.soft_keyboard_on {
         s.soft_keyboard_on = false;
         crate::android_sysui::set_keyboard(false);
     }
     crate::android_sysui::set_immersive(on);
+}
+
+/// Named quality presets (M1 «Session UX»). Each fits the toolbar
+/// sliders' ranges (fps 1..=60, JPEG 20..=95, scale 25..=100) so the
+/// sliders stay truthful after a preset click. «Авто» is NOT a preset
+/// row — it hands quality control back to the host's adaptive
+/// controller (`Command::Adaptive`) and is tracked via
+/// `quality_adaptive`, not by an index here.
+pub(crate) const QUALITY_PRESETS: [(&str, u8, u8, u16); 4] = [
+    ("Лучшее", 30, 90, 100),
+    ("Баланс", 20, 75, 100),
+    ("Экономно", 10, 55, 75),
+    ("Текст", 8, 90, 100),
+];
+
+/// Combo label for the current quality source.
+fn quality_source_label(s: &SessionHandle) -> &'static str {
+    if s.quality_adaptive || s.quality_params.is_none() {
+        "Авто"
+    } else if let Some(i) = s.quality_preset {
+        QUALITY_PRESETS[i].0
+    } else {
+        "Своя"
+    }
+}
+
+/// Apply a named preset: one-shot `Quality` command + the sliders mirror
+/// it (the cfg values are what the sliders render).
+fn apply_quality_preset(s: &mut SessionHandle, cfg: &mut AgentConfig, idx: usize) {
+    let (_, fps, jpeg_quality, scale_percent) = QUALITY_PRESETS[idx];
+    s.quality_preset = Some(idx);
+    cfg.fps = fps;
+    cfg.jpeg_quality = jpeg_quality;
+    cfg.scale_percent = scale_percent;
+    let _ = s.commands.send(Command::Quality {
+        fps,
+        jpeg_quality,
+        scale_percent,
+    });
+}
+
+/// The «Авто» preset: hand quality control back to the host's adaptive
+/// controller (undoes a manual preset/slider for the session). The host
+/// answers with `QualityTier`; a host with adaptation disabled in config
+/// answers `enabled = false` and the combo falls back to «Своя».
+fn apply_quality_auto(s: &mut SessionHandle) {
+    s.quality_preset = None;
+    s.quality_adaptive = true;
+    let _ = s.commands.send(Command::Adaptive(true));
+}
+
+/// The quality-preset row shared by the Android call menu and the
+/// chrome-less quickbar menu (a combo is too fiddly for touch there —
+/// plain buttons instead). The header shows the current quality source
+/// (Авто / preset / Своя) — the desktop combo carries the same info.
+fn preset_buttons(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConfig) {
+    ui.label(format!("Качество: {}", quality_source_label(s)));
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().spacing.button_padding = egui::vec2(8.0, 3.0);
+        let auto = ui
+            .button(if s.quality_adaptive {
+                "Авто ✓"
+            } else {
+                "Авто"
+            })
+            .on_hover_text("Адаптивное качество: хост сам подстраивается под канал");
+        if auto.clicked() {
+            apply_quality_auto(s);
+        }
+        for (i, (label, ..)) in QUALITY_PRESETS.iter().enumerate() {
+            let mark = if s.quality_preset == Some(i) && !s.quality_adaptive {
+                " ✓"
+            } else {
+                ""
+            };
+            if ui.button(format!("{label}{mark}")).clicked() {
+                apply_quality_preset(s, cfg, i);
+            }
+        }
+    });
 }
 
 /// The central remote view: the fitted video, the cursor overlay and
@@ -1078,10 +1201,41 @@ fn stats_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
             ui.end_row();
 
             ui.label("Приём");
-            ui.label(format!(
-                "{:.1} fps (хост подсказывает {} fps)",
-                s.recv_fps, s.fps_hint
-            ));
+            ui.label(match s.target_fps {
+                // Live target from HostStats (proto v10): what the host's
+                // ticker ACTUALLY runs at right now, after adaptive tiers
+                // and presets.
+                Some(t) => format!("{:.1} fps из {t} (цель хоста)", s.recv_fps),
+                None => format!(
+                    "{:.1} fps (хост подсказывает {} fps)",
+                    s.recv_fps, s.fps_hint
+                ),
+            });
+            ui.end_row();
+
+            ui.label("Кодирование");
+            ui.label(match (s.encode_ms, s.capture_ms) {
+                (Some(e), Some(c)) => {
+                    format!("{e} мс кодек · {c} мс захват")
+                }
+                (Some(e), None) => format!("{e} мс кодек"),
+                (None, Some(c)) => format!("{c} мс захват"),
+                _ => "—".to_string(),
+            })
+            .on_hover_text(
+                "Сколько у хоста занимает один кадр: захват экрана и сжатие \
+                 (среднее по последним кадрам). Растёт — хост не успевает за fps.",
+            );
+            ui.end_row();
+
+            ui.label("Потери");
+            let lost = s.frames_lost;
+            ui.label(format!("{lost} кадров")).on_hover_text(
+                "Кадры, не дошедшие до viewer'а (пропуски в последовательности). \
+                 Надёжные транспорты (TCP, relay, WebRTC-каналы) потерь не дают — \
+                 счётчик загорится на lossy-пути или при баге хоста. \
+                 Медленный, но живой канал виден в строке «Приём».",
+            );
             ui.end_row();
 
             ui.label("Битрейт");
@@ -1550,5 +1704,73 @@ mod tests {
         let fit2 = fit_size(av, 1080.0, 1920.0);
         assert!(fit2.x <= 400.0 + f32::EPSILON && fit2.y <= 800.0 + f32::EPSILON);
         assert!((fit2.x / fit2.y - 1080.0 / 1920.0).abs() < 1e-3);
+    }
+
+    /// Every preset must sit inside the toolbar sliders' ranges — after
+    /// a preset click the sliders render the cfg values verbatim, and a
+    /// value outside the range would clamp (slider shows one thing, the
+    /// host streams another).
+    #[test]
+    fn quality_presets_fit_slider_ranges() {
+        let mut labels = Vec::new();
+        for (label, fps, q, scale) in QUALITY_PRESETS {
+            assert!((1..=60).contains(&fps), "{label}: fps {fps} out of range");
+            assert!((20..=95).contains(&q), "{label}: jpeg {q} out of range");
+            assert!(
+                (25..=100).contains(&scale),
+                "{label}: scale {scale} out of range"
+            );
+            labels.push(label);
+        }
+        let unique = labels.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), QUALITY_PRESETS.len(), "duplicate labels");
+    }
+
+    /// The combo label tracks the quality source: adaptive wins, then
+    /// the picked preset, otherwise the hand-moved sliders («Своя»).
+    /// Before the host's first QualityTier there is no manual action
+    /// yet — the optimistic default is «Авто».
+    #[test]
+    fn quality_source_label_follows_state() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = SessionHandle::new(cmd_tx, ev_rx);
+        assert_eq!(quality_source_label(&s), "Авто");
+        s.quality_params = Some((20, 75, 100));
+        s.quality_adaptive = true;
+        assert_eq!(quality_source_label(&s), "Авто");
+        s.quality_adaptive = false;
+        assert_eq!(quality_source_label(&s), "Своя");
+        s.quality_preset = Some(2);
+        assert_eq!(quality_source_label(&s), QUALITY_PRESETS[2].0);
+    }
+
+    /// The stats panel paints with the new proto-v10 rows filled in —
+    /// encode/capture times, live target fps and a nonzero loss counter
+    /// must not panic the grid layout (a regression here would blank the
+    /// panel on exactly the sessions that need it).
+    #[test]
+    fn stats_panel_renders_with_hoststats_and_losses() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = SessionHandle::new(cmd_tx, ev_rx);
+        s.panel_stats = true;
+        s.encode_ms = Some(12);
+        s.capture_ms = Some(4);
+        s.target_fps = Some(24);
+        s.frames_lost = 7;
+        let mut cfg = AgentConfig::default();
+
+        let ctx = egui::Context::default();
+        let mut ever_painted = false;
+        for _pass in 0..4 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                session_ui(ctx, &mut s, &mut cfg);
+            });
+            if !out.shapes.is_empty() {
+                ever_painted = true;
+            }
+        }
+        assert!(ever_painted, "stats panel painted nothing");
     }
 }

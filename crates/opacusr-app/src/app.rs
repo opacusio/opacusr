@@ -103,6 +103,23 @@ pub struct SessionHandle {
     pub quality_params: Option<(u8, u8, u16)>,
     /// `false` = a manual quality setting disabled the controller.
     pub quality_adaptive: bool,
+    /// Which named quality preset is active ([`view::QUALITY_PRESETS`]
+    /// index); `None` = the sliders were moved by hand («Своя»). «Авто»
+    /// is tracked by [`SessionHandle::quality_adaptive`], not here.
+    pub quality_preset: Option<usize>,
+    /// EWMA of the host's per-frame encode wall time (ms, from
+    /// `HostStats`); `None` = not reported yet (pre-v10 host or the
+    /// first 5 s of the session).
+    pub encode_ms: Option<u32>,
+    /// EWMA of the host's per-frame capture wall time (ms).
+    pub capture_ms: Option<u32>,
+    /// fps the host's stream ticker runs at right now (live, from
+    /// `HostStats`); `None` = not reported — the static `fps_hint`
+    /// handshake value is the fallback.
+    pub target_fps: Option<u8>,
+    /// Cumulative video frames lost in transit (seq gaps), from
+    /// `ClientEvent::FramesLost`.
+    pub frames_lost: u64,
     /// Remote cursor shapes seen this session (bounded cache).
     pub cursor_shapes: std::collections::HashMap<u64, RemoteCursor>,
     /// Latest cursor position: (x, y, visible, shape id) in native
@@ -203,6 +220,11 @@ impl SessionHandle {
             stats_win: std::collections::VecDeque::new(),
             quality_tier: None,
             quality_params: None,
+            quality_preset: None,
+            encode_ms: None,
+            capture_ms: None,
+            target_fps: None,
+            frames_lost: 0,
             disconnect_requested: false,
             quality_adaptive: false,
             cursor_shapes: std::collections::HashMap::new(),
@@ -1048,8 +1070,11 @@ impl App {
     }
 
     /// Phone system UI back to normal after a session (rotation,
-    /// soft keyboard, immersive bars). Desktop: all no-ops.
+    /// soft keyboard, immersive bars). Desktop: exit native fullscreen
+    /// too — the ⛶/F11 mode must not leak into the home screen.
     fn restore_phone_system_ui(&mut self) {
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         crate::android_sysui::set_landscape(false);
         crate::android_sysui::set_keyboard(false);
         crate::android_sysui::set_immersive(false);
@@ -1583,6 +1608,18 @@ impl eframe::App for App {
                     sess.quality_tier = if enabled { Some(tier) } else { None };
                     sess.quality_params = Some((fps, jpeg_quality, scale_percent));
                 }
+                ClientEvent::HostStats {
+                    encode_ms,
+                    capture_ms,
+                    target_fps,
+                } => {
+                    sess.encode_ms = Some(encode_ms);
+                    sess.capture_ms = Some(capture_ms);
+                    sess.target_fps = Some(target_fps);
+                }
+                ClientEvent::FramesLost(total) => {
+                    sess.frames_lost = total;
+                }
                 ClientEvent::SessionRoute { .. } => {
                     // Handled before the session borrow (the address
                     // book must survive a dropped session).
@@ -1643,15 +1680,13 @@ impl eframe::App for App {
                     crate::android_sysui::set_immersive(true);
                 }
             }
-            // F11 works even while a text field is focused. Desktop:
-            // real OS fullscreen; the chrome-less viewer mode follows so
-            // both platforms hide the toolbar/sidebar together.
+            // F11 works even while a text field is focused. One toggle
+            // for the whole fullscreen UX (same as the ⛶ buttons):
+            // chrome-less viewer mode + real OS fullscreen on desktop,
+            // immersive bars on Android.
             if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
-                let full = ctx.input(|i| i.viewport().fullscreen == Some(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
                 if let Some(sess) = &mut self.session {
-                    sess.fullscreen = !full;
-                    crate::android_sysui::set_immersive(sess.fullscreen);
+                    crate::view::set_chromeless(ctx, sess, !sess.fullscreen);
                 }
             }
             // Letter shortcuts are ignored while the user is typing.

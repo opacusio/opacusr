@@ -25,7 +25,8 @@ Commercial remote-desktop tools route your sessions through the vendor's cloud. 
 | Feature | State |
 | --- | --- |
 | Screen streaming — H.264 (Cisco OpenH264, screen-content tuned) with JPEG fallback; adjustable quality / scale / fps | ✅ |
-| **Adaptive quality** — RTT/FPS-driven tiers, fast-degrade / slow-upgrade hysteresis, manual override wins | ✅ |
+| **Adaptive quality** — RTT/FPS-driven tiers, fast-degrade / slow-upgrade hysteresis, manual override wins; named presets (Auto / Best / Balanced / Frugal / Text) hand control back without killing the controller for the session | ✅ |
+| **Session stats panel** — tier, receive-vs-target fps, wire bitrate, RTT, host-side encode/capture times (EWMA, 5 s reports), lost-frame counter (seq gaps) | ✅ |
 | **LAN discovery (mDNS)** — hosts announce `_opacusr._tcp.local.`; the viewer lists them on the connect tab — no server URL or ID to type on a LAN | ✅ |
 | **Multi-monitor** — enumerate + switch monitors mid-session (X11 RandR, GDI, DXGI) | ✅ |
 | **Clipboard sync** — both directions with echo suppression | ✅ |

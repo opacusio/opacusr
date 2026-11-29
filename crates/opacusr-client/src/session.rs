@@ -93,6 +93,11 @@ pub enum Command {
         jpeg_quality: u8,
         scale_percent: u16,
     },
+    /// Hand streaming quality back to the host's adaptive controller
+    /// (`true`, the «Авто» preset undoes a previous manual setting) or
+    /// disable it again (`false`). No parameters — the controller keeps
+    /// its own tier state; the host answers with `QualityTier`.
+    Adaptive(bool),
     Pause(bool),
     Ping,
     PushFile(PathBuf),
@@ -243,6 +248,20 @@ pub enum ClientEvent {
         scale_percent: u16,
         enabled: bool,
     },
+    /// Host → viewer: host-side pipeline snapshot (EWMA of encode and
+    /// capture wall time, the fps the host streams at right now) — the
+    /// session stats panel's «Кодирование» rows and the live target for
+    /// the received-fps comparison.
+    HostStats {
+        encode_ms: u32,
+        capture_ms: u32,
+        target_fps: u8,
+    },
+    /// Host → viewer: the cumulative count of video frames that went
+    /// missing in transit (gaps in `VideoFrame.seq`). Reliable transports
+    /// never reorder or drop, so today it stays 0 — the counter lights up
+    /// the moment any lossy path appears (and catches a peer bug too).
+    FramesLost(u64),
     Notice(String),
     /// The connection ladder locked onto one route: `peer_id` is the
     /// host's handshake-reported ID, `target` the address it was
@@ -476,6 +495,11 @@ pub struct SessionClient {
     /// Frames received since the last `LinkStats` report (for recv_fps).
     frames_since_stats: u32,
     stats_started: Instant,
+    /// Last received `VideoFrame.seq` — gaps in the monotonic sequence
+    /// count frames lost in transit (see [`ClientEvent::FramesLost`]).
+    last_video_seq: Option<u64>,
+    /// Cumulative lost frames this session.
+    frames_lost: u64,
     /// Frame-arrival jitter (RFC 3550-style EWMA of |Δ − Δ̄|, ms) for the
     /// `LinkStats` report; drives the host's adaptive-quality tiers.
     last_frame_arrival: Option<Instant>,
@@ -785,6 +809,8 @@ impl SessionClient {
             audio_muted: false,
             frames_since_stats: 0,
             stats_started: Instant::now(),
+            last_video_seq: None,
+            frames_lost: 0,
             last_frame_arrival: None,
             smoothed_delta_ms: 0.0,
             jitter_ms: 0.0,
@@ -1075,6 +1101,7 @@ impl SessionClient {
                 jpeg_quality,
                 scale_percent,
             }),
+            Command::Adaptive(on) => Message::AdaptiveQuality(on),
             Command::Pause(p) => Message::Pause(p),
             Command::Ping => {
                 let n = self.next_ping;
@@ -1203,6 +1230,19 @@ impl SessionClient {
             Message::VideoFrame(frame) => {
                 self.screen = (frame.width, frame.height);
                 self.frames_since_stats = self.frames_since_stats.saturating_add(1);
+                // Transit-loss accounting: the seq is strictly monotonic
+                // per session; every skipped number is a frame the host
+                // sent (or the transport promised) that never arrived.
+                // Reliable channels keep this at zero; a future lossy
+                // path (or a buggy peer skipping seqs) lights it up.
+                if let Some(last) = self.last_video_seq {
+                    let lost = video_seq_gap(last, frame.seq);
+                    if lost > 0 {
+                        self.frames_lost = self.frames_lost.saturating_add(lost);
+                        let _ = self.events.send(ClientEvent::FramesLost(self.frames_lost));
+                    }
+                }
+                self.last_video_seq = Some(frame.seq);
                 // Arrival jitter (RFC 3550-ish): smooth the inter-arrival
                 // time, then EWMA the deviation from that smooth estimate.
                 let now = Instant::now();
@@ -1389,6 +1429,13 @@ impl SessionClient {
                     jpeg_quality: t.jpeg_quality,
                     scale_percent: t.scale_percent,
                     enabled: t.enabled,
+                });
+            }
+            Message::HostStats(h) => {
+                let _ = self.events.send(ClientEvent::HostStats {
+                    encode_ms: h.encode_ms,
+                    capture_ms: h.capture_ms,
+                    target_fps: h.target_fps,
                 });
             }
             other => {
@@ -1594,4 +1641,41 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Frames that went missing between two `VideoFrame` sequence numbers.
+/// The host's seq is strictly monotonic and the session channels are
+/// reliable-ordered, so a healthy pair always yields 0; a positive gap
+/// means the frames with `last + 1 .. seq` never arrived (a lossy
+/// transport path, or a peer bug — both worth showing in the stats).
+/// A seq that goes BACKWARD or repeats is ignored (nothing to count,
+/// never resynchronize backwards).
+fn video_seq_gap(last: u64, seq: u64) -> u64 {
+    seq.saturating_sub(last).saturating_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seq_gap_counts_missing_frames() {
+        assert_eq!(video_seq_gap(0, 1), 0); // consecutive — nothing lost
+        assert_eq!(video_seq_gap(9, 10), 0);
+        assert_eq!(video_seq_gap(9, 13), 3); // 10, 11, 12 vanished
+        assert_eq!(video_seq_gap(0, 7), 6);
+    }
+
+    #[test]
+    fn seq_gap_ignores_replays_and_reordering() {
+        // A repeated or backward seq must never inflate the counter.
+        assert_eq!(video_seq_gap(13, 13), 0);
+        assert_eq!(video_seq_gap(13, 5), 0);
+        assert_eq!(video_seq_gap(13, 0), 0);
+    }
+
+    #[test]
+    fn seq_gap_saturates_instead_of_overflowing() {
+        assert_eq!(video_seq_gap(0, u64::MAX), u64::MAX.saturating_sub(1));
+    }
 }
