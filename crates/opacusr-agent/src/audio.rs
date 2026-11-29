@@ -350,8 +350,11 @@ fn start_capture(
                     if !want.is_empty() {
                         found = host.input_devices().ok().and_then(|mut devs| {
                             devs.find(|d| {
-                                d.name()
-                                    .map(|n| n.to_ascii_lowercase().contains(&want))
+                                // cpal 0.18 replaced DeviceTrait::name() with
+                                // description() -> DeviceDescription (name() is
+                                // now a method on that struct).
+                                d.description()
+                                    .map(|dd| dd.name().to_ascii_lowercase().contains(&want))
                                     .unwrap_or(false)
                             })
                         });
@@ -363,18 +366,22 @@ fn start_capture(
                         .or_else(|| host.default_input_device())
                         .ok_or_else(|| "no input device available".to_string())?
                 };
-                let name = device.name().unwrap_or_else(|_| "?".into());
+                let name = device
+                    .description()
+                    .map(|dd| dd.name().to_string())
+                    .unwrap_or_else(|_| "?".into());
                 let config: cpal::StreamConfig = device
                     .default_input_config()
                     .map_err(|e| e.to_string())?
                     .into();
-                let (sr, ch) = (config.sample_rate.0, config.channels as usize);
+                // cpal 0.18 made SampleRate a plain u32 alias.
+                let (sr, ch) = (config.sample_rate, config.channels as usize);
 
                 let err_fn = move |e| tracing::debug!(target: "opacusr", "cpal input: {e}");
                 let tx = chunk_tx.clone();
                 let stream = device
                     .build_input_stream(
-                        &config,
+                        config, // cpal 0.18 takes the config by value
                         move |data: &[f32], _| {
                             let _ = tx.send(CaptureChunk {
                                 samples: data.to_vec(),
