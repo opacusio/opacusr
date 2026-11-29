@@ -43,7 +43,7 @@
 | Самохостинговый сервер signaling + relay | ✅ |
 | Docker Compose (signaling + coturn) | ✅ |
 | Пакеты: deb (agent + viewer, systemd unit, .desktop) · MSI (WiX) · release-CI | ✅ |
-| Захват: DXGI Desktop Duplication (Windows), X11 (Linux), Wayland через PipeWire-портал (эксперим.) | ✅ |
+| Захват: DXGI Desktop Duplication (Windows), X11 (Linux), Wayland через PipeWire-портал (в стандартной сборке) | ✅ |
 
 ## Быстрый старт
 
@@ -175,13 +175,13 @@ cargo build --release          # всё
 cargo test  --workspace        # 40 тестов, включая полный E2E-цикл (уже с H.264)
 ```
 
-Rust 1.75+ (edition 2021). Для сборки на Linux нужны клиентские библиотеки X11 (`libx11-dev`, `libxi-dev` на Debian/Ubuntu) и `libasound2-dev` (аудио); NASM опционален (ускоряет встроенный OpenH264). Захват на Windows — DXGI Desktop Duplication с фолбэком на GDI (`--capture gdi` — принудительно); macOS — core-graphics там, где доступно (см. [docs/platforms.md](docs/platforms.md)).
+Rust 1.75+ (edition 2021). Для сборки на Linux нужны клиентские библиотеки X11 (`libx11-dev`, `libxi-dev` на Debian/Ubuntu), `libasound2-dev` (аудио) и `libpipewire-0.3-dev` + `libspa-0.2-dev` (захват через PipeWire-портал для Wayland, входит в стандартный набор фич; в рантайме нужна только `libpipewire-0.3.so.0` — предустановлена на любом десктопном дистрибутиве). NASM опционален (ускоряет встроенный OpenH264). Захват на Windows — DXGI Desktop Duplication с фолбэком на GDI (`--capture gdi` — принудительно); macOS — core-graphics там, где доступно (см. [docs/platforms.md](docs/platforms.md)).
 
 Опциональные сборки:
 
 ```bash
-cargo build --release --features opacusr-capture/pipewire   # Wayland через портал (нужны libpipewire-0.3-dev, libspa-0.2-dev)
 cargo build --release --no-default-features                 # без аудио (например, кросс-сборка windows-gnu)
+cargo build --release -p opacusr-capture --no-default-features  # без захвата X11/PipeWire (stub-бэкенд)
 ```
 
 ## Архитектура за минуту
@@ -210,7 +210,7 @@ cargo build --release --no-default-features                 # без аудио 
 | `opacusr-proto` | Сообщения, framing, signaling-пакеты (bincode) |
 | `opacusr-crypto` | Вывод PSK, challenge-response, сессионная криптография |
 | `opacusr-transport` | Транспорты WebRTC / TCP / relay, чанкинг, защищённая сессия, движок передачи файлов, signaling-клиент |
-| `opacusr-capture` | Захват экрана: X11 (RandR, мультимонитор), DXGI Desktop Duplication + GDI (Windows), PipeWire-портал (Wayland, эксперим.), тестовый источник |
+| `opacusr-capture` | Захват экрана: X11 (RandR, мультимонитор), DXGI Desktop Duplication + GDI (Windows), PipeWire-портал (Wayland, дефолтная фича), тестовый источник |
 | `opacusr-codec` | JPEG + H.264 (OpenH264) за трейтом `VideoEncoder/Decoder` |
 | `opacusr-input` | Ввод (enigo), воркер буфера обмена, тестовые дубли |
 | `opacusr-server` | axum WebSocket signaling + TCP relay hub |

@@ -113,7 +113,7 @@ desktop, transfer files, chat and open a remote terminal. WebRTC data \
 channels with TCP relay fallback, end-to-end encrypted."""
 section = "net"
 priority = "optional"
-depends = "$auto, libx11-6, libxtst6, libxi6"
+depends = "$auto, libx11-6, libxtst6, libxi6, libpipewire-0.3-0"
 assets = [
     ["target/release/opacusr", "usr/bin/opacusr", "755"],
     ["../../assets/opacusr.desktop", "usr/share/applications/opacusr.desktop", "644"],

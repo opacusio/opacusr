@@ -5268,6 +5268,7 @@ dependencies = [
  "async-std",
  "cc",
  "jni-sys 0.4.1",
+ "libc",
  "opacusr-proto",
  "pipewire",
  "thiserror 2.0.21",

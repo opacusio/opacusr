@@ -20,7 +20,12 @@ x11rb = { workspace = true, optional = true }
 jni-sys = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Wayland (PipeWire) capture — optional, experimental. See src/wayland.rs.
+# DmaBuf import in wayland.rs (mmap + DMA_BUF_IOCTL_SYNC) — nothing
+# beyond the raw syscalls. Only used under the pipewire feature, so it
+# rides that feature's optional set (no unused-dep warning in the
+# no-default-features shape).
+libc = { version = "0.2", optional = true }
+# Wayland (PipeWire) capture. See src/wayland.rs.
 # The xdg-desktop-portal asks the user which monitor to share.
 ashpd = { version = "0.11", optional = true, default-features = false, features = [
     "async-std",
@@ -58,12 +63,18 @@ windows = { version = "0.59", features = [
 cc = "1"
 
 [features]
-default = ["x11"]
+# PipeWire rides in the default set: the portal backend is the only
+# native-Wayland capture path, it field-tested green through the
+# multi-monitor / IME / cursor-metadata rounds, and the release
+# pipeline no longer needs a second wayland artifact. Builds now link
+# libpipewire-0.3.so.0 at runtime (present on every desktop distro).
+default = ["x11", "pipewire"]
 x11 = ["dep:x11rb"]
 pipewire = [
     "dep:ashpd",
     "dep:pipewire",
     "dep:async-std",
+    "dep:libc",
     "dep:wayland-client",
     "dep:wayland-protocols",
 ]

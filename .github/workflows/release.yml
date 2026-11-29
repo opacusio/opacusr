@@ -18,7 +18,7 @@ jobs:
     env:
       # libspa-sys 0.8 builds bindings with bindgen 0.69, which misparses
       # against the runner's default LLVM 23 libclang — pin clang 18 for
-      # the Wayland/PipeWire variant build below.
+      # the PipeWire capture backend (in the default feature set).
       LIBCLANG_PATH: /usr/lib/llvm-18/lib
     steps:
       - uses: actions/checkout@v7
@@ -53,6 +53,12 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
       - name: Build
+        # One Linux build carries both native backends: the PipeWire
+        # portal capture (Wayland) rides in opacusr-capture's default
+        # feature set next to X11 — no more separate linux-wayland
+        # artifact. agent + viewer binaries link libpipewire-0.3.so.0
+        # dynamically (present on every desktop distro); the server
+        # does not capture and stays free of it.
         run: cargo build --release -p opacusr-app -p opacusr-agent -p opacusr-server
       - name: Test
         run: cargo test --workspace
@@ -60,6 +66,11 @@ jobs:
         run: |
           ./target/release/opacusr-agent --version
           ./target/release/opacusr-server --version
+          # The promotion must be real: capture-capable binaries link
+          # libpipewire-0.3, the capture-free server does not.
+          ldd target/release/opacusr-agent | grep -q libpipewire-0.3
+          ldd target/release/opacusr | grep -q libpipewire-0.3
+          ! ldd target/release/opacusr-server | grep -q libpipewire
       - name: Build debs
         run: |
           cargo install cargo-deb
@@ -72,41 +83,18 @@ jobs:
           cp target/release/opacusr target/release/opacusr-agent target/release/opacusr-server \
              dist/opacusr-${GITHUB_REF_NAME#v}-linux-x86_64/
           cp README.md README.ru.md LICENSE dist/opacusr-${GITHUB_REF_NAME#v}-linux-x86_64/
-          tar -czf opacusr-${GITHUB_REF_NAME#v}-linux-x86_64.tar.gz -C dist opacusr-${GITHUB_REF_NAME#v}-linux-x86_64
-      - name: Build Wayland/PipeWire variant
-        # Second build with the xdg-desktop-portal ScreenCast + PipeWire
-        # backend enabled, for native-Wayland hosts. These binaries link
-        # libpipewire-0.3.so.0 dynamically — present on every desktop
-        # distro, absent on headless servers; the default (X11) artifacts
-        # above stay fully self-contained, so Wayland support ships
-        # separately instead of burdening them.
-        run: cargo build --release -p opacusr-app -p opacusr-agent -p opacusr-server --features opacusr-capture/pipewire
-      - name: Smoke test Wayland variant
-        run: ./target/release/opacusr-agent --version
-      - name: Package Wayland tar.gz
-        run: |
-          VER="${GITHUB_REF_NAME#v}"
-          mkdir -p dist/opacusr-${VER}-linux-wayland-x86_64
-          cp target/release/opacusr target/release/opacusr-agent target/release/opacusr-server \
-             dist/opacusr-${VER}-linux-wayland-x86_64/
-          cp README.md README.ru.md LICENSE dist/opacusr-${VER}-linux-wayland-x86_64/
           printf '%s\n' \
-            'This build includes the PipeWire (xdg-desktop-portal ScreenCast)' \
-            'capture backend for native Wayland sessions.' \
-            '' \
-            'Runtime requirement: libpipewire-0.3.so.0 (package libpipewire-0.3-0' \
+            'Native Wayland sessions are captured through the xdg-desktop-portal' \
+            'ScreenCast + PipeWire backend (included in this build by default);' \
+            'runtime requirement: libpipewire-0.3.so.0 (package libpipewire-0.3-0' \
             'on Debian/Ubuntu; preinstalled on any desktop distro).' \
-            'On X11 sessions the regular build works the same way; this variant' \
-            'additionally covers Wayland via the portal (a consent dialog pops' \
-            'up on first share).' \
-            > dist/opacusr-${VER}-linux-wayland-x86_64/WAYLAND.txt
-          tar -czf opacusr-${VER}-linux-wayland-x86_64.tar.gz -C dist opacusr-${VER}-linux-wayland-x86_64
+            > dist/opacusr-${GITHUB_REF_NAME#v}-linux-x86_64/WAYLAND.txt
+          tar -czf opacusr-${GITHUB_REF_NAME#v}-linux-x86_64.tar.gz -C dist opacusr-${GITHUB_REF_NAME#v}-linux-x86_64
       - uses: actions/upload-artifact@v7
         with:
           name: linux-artifacts
           path: |
             opacusr-*-linux-x86_64.tar.gz
-            opacusr-*-linux-wayland-x86_64.tar.gz
             *.deb
 
   windows:

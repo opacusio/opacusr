@@ -119,7 +119,7 @@ unattended access protected by a challenge-response password check \
 (Argon2id + ChaCha20-Poly1305 end-to-end encryption)."""
 section = "net"
 priority = "optional"
-depends = "$auto, libx11-6, libxtst6, libxi6, libasound2"
+depends = "$auto, libx11-6, libxtst6, libxi6, libasound2, libpipewire-0.3-0"
 assets = [
     ["target/release/opacusr-agent", "usr/bin/opacusr-agent", "755"],
     ["../../assets/opacusr-agent.service", "usr/lib/systemd/user/opacusr-agent.service", "644"],

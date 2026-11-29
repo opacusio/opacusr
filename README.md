@@ -43,7 +43,7 @@ Commercial remote-desktop tools route your sessions through the vendor's cloud. 
 | Signaling + relay self-hosted server | ✅ |
 | Docker Compose bundle (signaling + coturn) | ✅ |
 | Packages: deb (agent + viewer, systemd unit, .desktop) · MSI (WiX) · release CI | ✅ |
-| Capture: DXGI Desktop Duplication (Windows), X11 (Linux), Wayland via PipeWire portal (experimental) | ✅ |
+| Capture: DXGI Desktop Duplication (Windows), X11 (Linux), Wayland via PipeWire portal (in the default build) | ✅ |
 
 ## Quick start
 
@@ -185,13 +185,13 @@ cargo build --release          # everything
 cargo test  --workspace        # 40 tests incl. a full E2E session (H.264 in the loop)
 ```
 
-Rust 1.75+ (edition 2021). Linux builds need X11 client libraries (`libx11-dev`, `libxi-dev` on Debian/Ubuntu) and `libasound2-dev` (audio); NASM is optional (speeds up the bundled OpenH264). Windows capture uses DXGI Desktop Duplication with a GDI fallback (`--capture gdi` to force); macOS uses core-graphics where available (see [docs/platforms.md](docs/platforms.md)).
+Rust 1.75+ (edition 2021). Linux builds need X11 client libraries (`libx11-dev`, `libxi-dev` on Debian/Ubuntu), `libasound2-dev` (audio), and `libpipewire-0.3-dev` + `libspa-0.2-dev` (the PipeWire portal capture for Wayland, part of the default feature set; at runtime only `libpipewire-0.3.so.0` is needed — preinstalled on every desktop distro). NASM is optional (speeds up the bundled OpenH264). Windows capture uses DXGI Desktop Duplication with a GDI fallback (`--capture gdi` to force); macOS uses core-graphics where available (see [docs/platforms.md](docs/platforms.md)).
 
 Optional builds:
 
 ```bash
-cargo build --release --features opacusr-capture/pipewire   # Wayland via the portal (needs libpipewire-0.3-dev, libspa-0.2-dev)
 cargo build --release --no-default-features                 # no audio (quick builds on hosts without ALSA headers)
+cargo build --release -p opacusr-capture --no-default-features  # no X11/PipeWire capture (stub backend)
 ```
 
 For the `x86_64-pc-windows-gnu` cross build, `.cargo/config.toml` links
@@ -225,7 +225,7 @@ Details: [docs/architecture.md](docs/architecture.md) · wire format: [docs/prot
 | `opacusr-proto` | Messages, framing, signaling payloads (bincode) |
 | `opacusr-crypto` | PSK derivation, challenge-response, session crypto |
 | `opacusr-transport` | WebRTC / TCP / relay transports, chunking, secure session, file-transfer engine, signaling client |
-| `opacusr-capture` | Screen capture: X11 (RandR multi-monitor), DXGI Desktop Duplication + GDI (Windows), PipeWire portal (Wayland, experimental), test source |
+| `opacusr-capture` | Screen capture: X11 (RandR multi-monitor), DXGI Desktop Duplication + GDI (Windows), PipeWire portal (Wayland, default feature), test source |
 | `opacusr-codec` | JPEG + H.264 (OpenH264) video codecs behind a `VideoEncoder/Decoder` trait |
 | `opacusr-input` | Input injection (enigo), clipboard worker, test doubles |
 | `opacusr-server` | axum WebSocket signaling + TCP relay hub |

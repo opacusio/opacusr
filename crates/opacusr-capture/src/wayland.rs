@@ -1,10 +1,10 @@
 //! Linux/Wayland backend: xdg-desktop-portal ScreenCast + PipeWire.
 //!
-//! Experimental, behind the `pipewire` cargo feature (not default: it
-//! needs `libpipewire-0.3-dev` + `libspa-0.2-dev` at build time):
+//! Part of the default feature set (build time needs `libpipewire-0.3-dev`
+//! + `libspa-0.2-dev`):
 //!
 //! ```sh
-//! cargo build --release --features pipewire
+//! cargo build --release
 //! ```
 //!
 //! Flow: the agent asks the desktop portal (org.freedesktop.portal.ScreenCast)
@@ -27,6 +27,12 @@
 //! duplication: idle timeouts re-serve the last frame. When the portal is
 //! unavailable (headless, X11 session), [`platform_capture`] falls back to
 //! the X11 backend (XWayland covers most apps).
+//!
+//! Buffer memory follows the compositor: the stream advertises
+//! `MemPtr | MemFd | DmaBuf` in the buffers negotiation — shared memory is
+//! read as a plain slice, GPU dmabuf planes are mmap-imported per frame
+//! (read bracketed by `DMA_BUF_IOCTL_SYNC`, see [`DmaBufMapping`]) so the
+//! compositor does not have to copy the framebuffer into a memfd.
 //!
 //! The streams are negotiated with `CursorMode::Metadata`, so the
 //! compositor attaches a `spa_meta_cursor` to every buffer (position +
@@ -622,12 +628,44 @@ fn pipewire_loop(
                     }
                 };
                 let expected = stride * h as usize;
-                let Some(bytes) = data.data() else {
-                    return; // DmaBuf not supported in this backend
+
+                // Frame pixels: whatever memory the compositor chose.
+                // Shared memory (MemPtr, and MAP_BUFFERS-mapped MemFd)
+                // arrives as a plain slice; a GPU dmabuf is mmap'd below
+                // (zero-copy path). Everything else (MemId) is dropped.
+                let (chunk_off, chunk_size) = {
+                    let chunk = data.chunk();
+                    (chunk.offset() as usize, chunk.size() as usize)
                 };
-                if bytes.len() < expected {
-                    return;
-                }
+
+                // A GPU dmabuf is imported (mmap'd) before the pixels
+                // are read; the mapping must outlive `bytes` below, so
+                // it is built first and matched by reference.
+                let dmabuf = match data.type_() {
+                    pw::spa::buffer::DataType::DmaBuf => match DmaBufMapping::map(data.as_raw()) {
+                        Some(m) => Some(m),
+                        None => return,
+                    },
+                    _ => None,
+                };
+
+                let bytes: &[u8] = match &dmabuf {
+                    Some(m) => match m.frame_bytes(chunk_off, chunk_size, expected) {
+                        Some(b) => b,
+                        None => return,
+                    },
+                    None => {
+                        // Shared memory: MemPtr, and MemFd pre-mapped by
+                        // MAP_BUFFERS. Everything else (MemId) drops.
+                        let Some(b) = data.data() else {
+                            return;
+                        };
+                        if b.len() < expected {
+                            return;
+                        }
+                        &b[..expected]
+                    }
+                };
 
                 let Some(rgba) = frame_rgba(ud.format.format(), w, h, stride, bytes) else {
                     // YUV planar formats are a roadmap item.
@@ -699,7 +737,24 @@ fn pipewire_loop(
         .map_err(|e| format!("pod: {e}"))?
         .0
         .into_inner();
-        let mut params = [Pod::from_bytes(&values).ok_or("bad pod")?];
+
+        // And which buffer memory we can consume: shared memory always
+        // works, the dmabuf flag lets the compositor stream straight
+        // out of its GPU buffer (zero-copy — we mmap the fd per frame).
+        // Without a buffers param some compositors never consider
+        // dmabuf and memcpy every frame into a memfd instead.
+        let buffers_values: Vec<u8> = pw::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &pw::spa::pod::Value::Object(buffers_param()),
+        )
+        .map_err(|e| format!("buffers pod: {e}"))?
+        .0
+        .into_inner();
+
+        let mut params = [
+            Pod::from_bytes(&values).ok_or("bad pod")?,
+            Pod::from_bytes(&buffers_values).ok_or("bad buffers pod")?,
+        ];
 
         stream
             .connect(
@@ -719,6 +774,149 @@ fn pipewire_loop(
 
     mainloop.run();
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DmaBuf import (zero-copy path)
+// ---------------------------------------------------------------------------
+
+/// linux/dma-buf.h: `DMA_BUF_IOCTL_SYNC = _IOW('b', 0, struct
+/// dma_buf_sync)` — spelled out so the import needs nothing beyond
+/// `libc` (_IOW: dir WRITE 1<<30 | size 8<<16 | type 'b'<<8 | nr 0).
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong =
+    ((1u64 << 30) | (8u64 << 16) | (('b' as u64) << 8)) as libc::c_ulong;
+/// CPU read access (`DMA_BUF_SYNC_READ`).
+const DMA_BUF_SYNC_READ: u64 = 1;
+/// Begin of CPU access (`DMA_BUF_SYNC_START` = 0 << 2).
+const DMA_BUF_SYNC_START: u64 = 0;
+/// End of CPU access (`DMA_BUF_SYNC_END` = 1 << 2).
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+
+/// A CPU mapping of one dmabuf plane, synced + unmapped on drop.
+///
+/// The zero-copy path: the compositor exports the frame straight out
+/// of its GPU buffer instead of memcpy'ing it into a shared-memory
+/// blob — mapping the fd reads the pixels where the producer rendered
+/// them. The dma-buf sync protocol brackets the CPU read so the GPU's
+/// writes are visible before we sample them.
+struct DmaBufMapping {
+    fd: std::os::fd::RawFd,
+    ptr: *mut std::ffi::c_void,
+    len: usize,
+}
+
+impl DmaBufMapping {
+    /// Map the whole dmabuf object: offset 0, `maxsize` bytes (dmabuf
+    /// mmaps must be page-aligned; chunk offsets index into the same
+    /// mapping). `None` on invalid fd/size or mmap failure.
+    fn map(raw: &pipewire::spa::sys::spa_data) -> Option<Self> {
+        if raw.fd < 0 || raw.maxsize == 0 {
+            return None;
+        }
+        let len = raw.maxsize as usize;
+        // SAFETY: fd is a dmabuf handed to us by PipeWire for exactly
+        // this purpose; reading `len` bytes from offset 0 is within the
+        // object's contract (`frame_bytes` range-checks chunk offset+
+        // size against it before the region is touched).
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                raw.fd as std::os::fd::RawFd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            tracing::debug!(target: "opacusr", "pw: dmabuf mmap failed (fd {})", raw.fd);
+            return None;
+        }
+        let m = Self {
+            fd: raw.fd as std::os::fd::RawFd,
+            ptr,
+            len,
+        };
+        m.dma_buf_sync(DMA_BUF_SYNC_START);
+        Some(m)
+    }
+
+    /// `DMA_BUF_IOCTL_SYNC` — begin/end CPU access so the producer's
+    /// GPU writes are coherent with our read. Best-effort: objects
+    /// without the ioctl (memfd stand-ins, exotic drivers) just
+    /// ENOTTY, which is harmless for linear coherent buffers.
+    fn dma_buf_sync(&self, phase: u64) {
+        let mut flags = DMA_BUF_SYNC_READ | phase;
+        // SAFETY: the sync ioctl takes this mapping's own fd and a
+        // pointer to one u64 (struct dma_buf_sync).
+        unsafe {
+            libc::ioctl(
+                self.fd,
+                DMA_BUF_IOCTL_SYNC,
+                &mut flags as *mut u64 as *mut std::ffi::c_void,
+            );
+        }
+    }
+
+    /// The pixel region of this frame: `chunk.offset` bytes into the
+    /// mapping, `chunk.size` long; the full `stride * height` payload
+    /// (`min_bytes`) must fit, otherwise the buffer metadata is
+    /// inconsistent and the frame is dropped.
+    fn frame_bytes(&self, offset: usize, size: usize, min_bytes: usize) -> Option<&[u8]> {
+        if offset.checked_add(size)? > self.len || size < min_bytes {
+            return None;
+        }
+        // SAFETY: offset+size <= len and the whole mapping is readable.
+        Some(unsafe { std::slice::from_raw_parts((self.ptr as *const u8).add(offset), size) })
+    }
+}
+
+impl Drop for DmaBufMapping {
+    fn drop(&mut self) {
+        self.dma_buf_sync(DMA_BUF_SYNC_END);
+        // SAFETY: exactly what `map` mapped.
+        unsafe { libc::munmap(self.ptr, self.len) };
+    }
+}
+
+/// A raw numeric SPA property key for object types libspa does not
+/// name (the `property!` macro calls `as_raw()` on the key).
+struct RawSpaKey(u32);
+
+impl RawSpaKey {
+    fn as_raw(&self) -> u32 {
+        self.0
+    }
+}
+
+/// SPA_PARAM_Buffers: `dataType = MemPtr | MemFd | DmaBuf` (flags
+/// choice). The key id 6 is `SPA_PARAM_BUFFERS_dataType` (spa/param/
+/// buffers.h); the memory-type values are `spa_data_type`.
+fn buffers_param() -> pw::spa::pod::Object {
+    use pw::spa::buffer::DataType;
+    use pw::spa::pod::{object, property};
+    use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Id};
+
+    let mem_ptr = DataType::MemPtr.as_raw();
+    let mem_fd = DataType::MemFd.as_raw();
+    let dma_buf = DataType::DmaBuf.as_raw();
+
+    let data_types = Choice::<Id>(
+        ChoiceFlags::empty(),
+        ChoiceEnum::Flags {
+            default: Id(mem_ptr | mem_fd | dma_buf),
+            flags: vec![Id(mem_ptr), Id(mem_fd), Id(dma_buf)],
+        },
+    );
+
+    object!(
+        pw::spa::utils::SpaTypes::ObjectParamBuffers,
+        pw::spa::param::ParamType::Buffers,
+        property!(
+            RawSpaKey(6),
+            pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Id(data_types))
+        ),
+    )
 }
 
 /// Convert one raw buffer into RGBA bytes per the negotiated format.
@@ -757,5 +955,95 @@ fn frame_rgba(
             Some(v)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `DMA_BUF_IOCTL_SYNC` encodes as `_IOW('b', 0, u64)` =
+    /// 0x40086200 (linux/dma-buf.h), and the sync phases keep their
+    /// documented bit positions.
+    #[test]
+    fn dma_buf_sync_ioctl_encoding() {
+        assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);
+        assert_eq!(DMA_BUF_SYNC_READ, 1);
+        assert_eq!(DMA_BUF_SYNC_START, 0);
+        assert_eq!(DMA_BUF_SYNC_END, 1 << 2);
+    }
+
+    /// The SPA_PARAM_Buffers negotiation object: one property, the
+    /// dataType flags choice naming MemPtr/MemFd/DmaBuf with the OR of
+    /// all three as the default.
+    #[test]
+    fn buffers_param_advertises_all_memory_types() {
+        use pw::spa::buffer::DataType;
+        use pw::spa::pod::{ChoiceValue, Value};
+        use pw::spa::utils::ChoiceEnum;
+
+        let obj = buffers_param();
+        assert_eq!(obj.properties.len(), 1);
+        assert_eq!(obj.properties[0].key, 6);
+        let Value::Choice(ChoiceValue::Id(choice)) = &obj.properties[0].value else {
+            panic!("dataType must be an Id choice");
+        };
+        let ChoiceEnum::Flags { default, flags } = &choice.1 else {
+            panic!("dataType must be a flags choice");
+        };
+        let all = DataType::MemPtr.as_raw() | DataType::MemFd.as_raw() | DataType::DmaBuf.as_raw();
+        assert_eq!(default.0, all);
+        assert_eq!(
+            flags.iter().map(|f| f.0).collect::<Vec<_>>(),
+            vec![
+                DataType::MemPtr.as_raw(),
+                DataType::MemFd.as_raw(),
+                DataType::DmaBuf.as_raw()
+            ]
+        );
+    }
+
+    /// The mapping plumbing (mmap fd → frame_bytes slice math) with a
+    /// plain memfd standing in for a dmabuf: the pattern written at
+    /// chunk.offset is exactly what the slice exposes, inconsistent
+    /// offset/size requests are refused, and an invalid fd does not
+    /// map. The ioctl is best-effort — a memfd ENOTTYs, the mapping
+    /// still works.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_mapping_reads_offset_region() {
+        let fd = unsafe { libc::memfd_create(c"opacusr-test".as_ptr(), 0) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd, 64) }, 0);
+        let pattern: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        assert_eq!(
+            unsafe { libc::pwrite(fd, pattern.as_ptr() as *const _, 8, 32) },
+            8
+        );
+
+        let raw = pipewire::spa::sys::spa_data {
+            fd: fd as i64,
+            maxsize: 64,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let m = DmaBufMapping::map(&raw).expect("memfd maps");
+        assert_eq!(m.frame_bytes(32, 8, 8).expect("region fits"), &pattern);
+        assert!(
+            m.frame_bytes(60, 8, 8).is_none(),
+            "offset+size past the mapping"
+        );
+        assert!(
+            m.frame_bytes(32, 4, 8).is_none(),
+            "region smaller than stride*h"
+        );
+        drop(m); // sync END + munmap paths run
+
+        let bad = pipewire::spa::sys::spa_data {
+            fd: -1,
+            maxsize: 64,
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert!(DmaBufMapping::map(&bad).is_none());
+        unsafe { libc::close(fd) };
     }
 }
