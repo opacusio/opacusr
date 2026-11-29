@@ -287,8 +287,9 @@ fn wasapi_loopback_once(
     tx: &Sender<CaptureChunk>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    use windows::Win32::Media::Audio::{eConsole, eRender};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    // eRender/eConsole live inside resolve_render_device; importing them
+    // here would trip `-D warnings` (unused imports) on MSVC.
 
     let result = (|| -> Result<(), String> {
         unsafe {
