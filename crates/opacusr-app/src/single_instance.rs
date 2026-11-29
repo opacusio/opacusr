@@ -66,12 +66,20 @@ pub fn acquire() -> bool {
         tracing::warn!(target: "opacusr", "single-instance show event unavailable");
         return true;
     }
+    // windows-sys 0.61: HANDLE is *mut c_void, which is !Send — the
+    // isize-typed 0.52 handle crossed the thread boundary implicitly.
+    // The raw handle is a kernel-object id (the watcher thread now owns
+    // the event, nobody closes it before process exit), so moving the
+    // value is safe: wrap it in a Send newtype for the compiler.
+    struct SendHandle(windows_sys::Win32::Foundation::HANDLE);
+    unsafe impl Send for SendHandle {}
+    let event = SendHandle(event);
     std::thread::Builder::new()
         .name("opacusr-show-watcher".into())
         .spawn(move || {
             loop {
                 let r = unsafe {
-                    windows_sys::Win32::System::Threading::WaitForSingleObject(event, 0xFFFF_FFFF)
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(event.0, 0xFFFF_FFFF)
                 };
                 if r != windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
                     // WAIT_FAILED (handle closed at process teardown) —
