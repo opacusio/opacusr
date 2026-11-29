@@ -198,33 +198,104 @@ fn start_capture(
     chunk_tx: Sender<CaptureChunk>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    if !device_sub.trim().is_empty() {
-        return Err("audio_device filter is not supported on Windows yet (loopback of the default output is always used)".into());
-    }
+    let device_sub = device_sub.to_string();
     std::thread::Builder::new()
         .name("opacusr-audio-cap".into())
-        .spawn(move || wasapi_loopback_loop(chunk_tx, stop))
+        .spawn(move || wasapi_loopback_loop(&device_sub, chunk_tx, stop))
         .map_err(|e| format!("audio thread: {e}"))?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn wasapi_loopback_loop(tx: Sender<CaptureChunk>, stop: Arc<AtomicBool>) {
-    use windows::Win32::Media::Audio::{eConsole, eRender};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
-    };
+fn wasapi_loopback_loop(device_sub: &str, tx: Sender<CaptureChunk>, stop: Arc<AtomicBool>) {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+
+    // Auto-recovery: a device invalidation (default-device change,
+    // unplugged sink, driver hiccup) surfaces as an error on any WASAPI
+    // call. Tear the whole chain down and re-init with the CURRENT
+    // device after a backoff — which also picks up a new default
+    // output, so a mid-session device switch keeps the stream alive.
+    while !stop.load(Ordering::Relaxed) {
+        match wasapi_loopback_once(device_sub, &tx, &stop) {
+            Ok(()) => return, // stop requested, clean exit
+            Err(e) => {
+                tracing::warn!(target: "opacusr", "audio capture ended: {e}; re-init in 2 s");
+                for _ in 0..20 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }
+}
+
+/// Resolve the loopback target: empty filter = the default output,
+/// non-empty = the first active render endpoint whose friendly name
+/// contains the substring (case-insensitive).
+#[cfg(windows)]
+fn resolve_render_device(
+    enumerator: &IMMDeviceEnumerator,
+    device_sub: &str,
+) -> Result<IMMDevice, String> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::System::Variant::VT_LPWSTR;
+
+    if device_sub.trim().is_empty() {
+        return unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .map_err(|e| format!("default output: {e}"));
+    }
+    let want = device_sub.trim().to_ascii_lowercase();
+    let coll = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+        .map_err(|e| format!("enumerate outputs: {e}"))?;
+    let n = unsafe { coll.GetCount() }.map_err(|e| format!("output count: {e}"))?;
+    for i in 0..n {
+        let Ok(dev) = (unsafe { coll.Item(i) }) else {
+            continue;
+        };
+        let name = (|| -> Option<String> {
+            let store = unsafe { dev.OpenPropertyStore(STGM_READ) }.ok()?;
+            let mut pv = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+            let out = if unsafe { pv.Anonymous.vt } == VT_LPWSTR
+                && !unsafe { pv.Anonymous.Anonymous.pwszVal }.is_null()
+            {
+                unsafe { pv.Anonymous.Anonymous.pwszVal.to_string() }.ok()
+            } else {
+                None
+            };
+            let _ = unsafe { PropVariantClear(&mut pv) };
+            out
+        })();
+        if let Some(name) = name {
+            if name.to_ascii_lowercase().contains(&want) {
+                return Ok(dev);
+            }
+        }
+    }
+    Err(format!("no output device matching {device_sub:?}"))
+}
+
+#[cfg(windows)]
+fn wasapi_loopback_once(
+    device_sub: &str,
+    tx: &Sender<CaptureChunk>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    use windows::Win32::Media::Audio::{eConsole, eRender};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
     let result = (|| -> Result<(), String> {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| format!("mmdevice: {e}"))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| format!("default output: {e}"))?;
+            let device = resolve_render_device(&enumerator, device_sub)?;
             let client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| format!("activate: {e}"))?;
@@ -298,9 +369,7 @@ fn wasapi_loopback_loop(tx: Sender<CaptureChunk>, stop: Arc<AtomicBool>) {
         }
     })();
 
-    if let Err(e) = result {
-        tracing::warn!(target: "opacusr", "audio capture ended: {e}");
-    }
+    result
 }
 
 /// Parse the fields the pipeline cares about: sample rate, channels,
@@ -324,7 +393,8 @@ fn parse_wave_format(fmt: &WAVEFORMATEX) -> (u32, u16, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Unix / macOS: cpal input device (mic or a monitor source by name)
+// Unix: cpal input device — PipeWire default-sink capture (system sound)
+// on Linux/BSD, mic or a monitor/any input device by name elsewhere
 // ---------------------------------------------------------------------------
 
 #[cfg(not(windows))]
@@ -344,9 +414,30 @@ fn start_capture(
         .spawn(move || {
             let host = cpal::default_host();
             let init = (|| -> Result<(), String> {
+                // Linux/BSD: default_host() prefers the PulseAudio host
+                // (pure-Rust PA protocol client; talks to PulseAudio OR
+                // PipeWire's pipewire-pulse socket) when the socket is
+                // reachable. On it, the default sink's monitor source
+                // ("Monitor of …") carries the SYSTEM sound, so an empty
+                // audio_device means system audio instead of the mic.
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "netbsd"
+                ))]
+                let on_pa = host.id() == cpal::platform::HostId::PulseAudio;
+                #[cfg(not(any(
+                    target_os = "linux",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "netbsd"
+                )))]
+                let on_pa = false;
+
                 let device: cpal::Device = {
                     let want = device_sub.trim().to_ascii_lowercase();
-                    let mut found: Option<cpal::Device> = None;
+                    let found: Option<cpal::Device>;
                     if !want.is_empty() {
                         found = host.input_devices().ok().and_then(|mut devs| {
                             devs.find(|d| {
@@ -361,6 +452,50 @@ fn start_capture(
                         if found.is_none() {
                             return Err(format!("no input device matching {device_sub:?}"));
                         }
+                    } else if on_pa {
+                        // System sound without manual picking: the default
+                        // sink's monitor source. Descriptions follow the PA
+                        // convention ("Monitor of <sink description>");
+                        // pipewire-pulse mirrors it.
+                        let sink_display = host
+                            .default_output_device()
+                            .and_then(|d| d.description().ok())
+                            .map(|dd| dd.name().to_string());
+                        let devices: Vec<cpal::Device> = host
+                            .input_devices()
+                            .map(|it| it.collect())
+                            .unwrap_or_default();
+                        found = devices
+                            .iter()
+                            .find(|d| {
+                                sink_display
+                                    .as_deref()
+                                    .and_then(|sink| {
+                                        d.description()
+                                            .ok()
+                                            .map(|dd| dd.name() == format!("Monitor of {sink}"))
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| {
+                                devices.iter().find(|d| {
+                                    d.description()
+                                        .map(|dd| dd.name().starts_with("Monitor of "))
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .cloned();
+                    } else {
+                        // Plain ALSA layer: PulseAudio-over-pulse may expose
+                        // "<sink>.monitor" capture sources; prefer one, else
+                        // the default input (mic).
+                        found = host.input_devices().ok().and_then(|mut devs| {
+                            devs.find(|d| {
+                                d.description()
+                                    .map(|dd| dd.name().contains(".monitor"))
+                                    .unwrap_or(false)
+                            })
+                        });
                     }
                     found
                         .or_else(|| host.default_input_device())

@@ -178,6 +178,19 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
             if s.audio_available && ui.toggle_value(&mut s.audio_on, "🔊 Звук").changed() {
                 let _ = s.commands.send(Command::Audio(s.audio_on));
             }
+            if s.audio_on {
+                // Viewer-local gain/mute — the host keeps streaming; the
+                // playback callback applies this client-side.
+                let mut vol = s.audio_volume;
+                let vol_ui = ui.add(egui::Slider::new(&mut vol, 0..=100).text("Громкость"));
+                if vol_ui.changed() {
+                    s.audio_volume = vol;
+                    let _ = s.commands.send(Command::AudioVolume(vol as f32 / 100.0));
+                }
+                if ui.toggle_value(&mut s.audio_muted, "🔇").changed() {
+                    let _ = s.commands.send(Command::AudioMute(s.audio_muted));
+                }
+            }
             if ui.button("🖨 Печать кадра").clicked() {
                 print_current_frame(s);
             }
@@ -267,6 +280,9 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
         }
         if s.audio_available && ui.toggle_value(&mut s.audio_on, "🔊").changed() {
             let _ = s.commands.send(Command::Audio(s.audio_on));
+        }
+        if s.audio_on && ui.toggle_value(&mut s.audio_muted, "🔇").changed() {
+            let _ = s.commands.send(Command::AudioMute(s.audio_muted));
         }
         ui.separator();
         // Quality sliders need desktop screen estate: on a phone

@@ -57,13 +57,22 @@ arboard = { workspace = true }
 audiopus = { workspace = true, optional = true }
 
 # Audio capture. Windows uses WASAPI loopback directly (see src/audio.rs);
-# Unix/macOS go through cpal (mic / any input device). Optional so hosts
-# without ALSA dev headers can build with `--no-default-features`.
-[target.'cfg(not(any(target_os = "windows", target_os = "android", target_os = "ios")))'.dependencies]
+# Unix/macOS go through cpal. Optional so hosts without ALSA dev headers
+# can build with `--no-default-features`.
+# Linux/BSD additionally enable cpal's PulseAudio host (pure-Rust PA
+# protocol client — talks to PulseAudio OR PipeWire's pipewire-pulse
+# socket) so an empty audio_device captures the DEFAULT SINK's monitor
+# ("Monitor of …" source = system sound) with no manual device picking;
+# hosts without a PA/pw socket fall back to the plain ALSA host.
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
+cpal = { workspace = true, optional = true, features = ["pulseaudio"] }
+
+[target.'cfg(not(any(target_os = "windows", target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "android", target_os = "ios")))'.dependencies]
 cpal = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.59", features = [
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Security",

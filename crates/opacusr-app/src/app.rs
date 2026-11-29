@@ -43,6 +43,11 @@ pub struct SessionHandle {
     pub clipboard_sync: bool,
     /// Audio requested from the host (button state).
     pub audio_on: bool,
+    /// Viewer-side audio gain, percent 0..=100 (client-local, no wire
+    /// traffic).
+    pub audio_volume: u32,
+    /// Viewer-side mute (client-local, no wire traffic).
+    pub audio_muted: bool,
     pub panel_chat: bool,
     pub panel_files: bool,
     pub panel_term: bool,
@@ -163,6 +168,8 @@ impl SessionHandle {
             audio_available: false,
             clipboard_sync: true,
             audio_on: false,
+            audio_volume: 100,
+            audio_muted: false,
             panel_chat: false,
             // Was `true` — a 320 px files sidebar ate the phone screen
             // (the «увеличь окно» report); it lives in the call menu now.

@@ -7,7 +7,7 @@
 //! see docs/roadmap.md.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -22,18 +22,26 @@ const PREBUFFER_FRAMES: usize = 4;
 pub struct AudioPlayer {
     tx: std::sync::mpsc::Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    /// Viewer gain in hundredths (0..=100), shared with the playback
+    /// callback (atomics so the UI thread never blocks the audio
+    /// callback).
+    volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AudioPlayer {
     pub fn start() -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU32::new(100));
+        let muted = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let stop2 = stop.clone();
+        let (vol2, mut2) = (volume.clone(), muted.clone());
         let thread = std::thread::Builder::new()
             .name("opacusr-audio-play".into())
             .spawn(move || {
-                if let Err(e) = play_loop(rx, stop2) {
+                if let Err(e) = play_loop(rx, stop2, vol2, mut2) {
                     tracing::warn!(target: "opacusr", "audio playback ended: {e}");
                 }
             })
@@ -41,6 +49,8 @@ impl AudioPlayer {
         Ok(Self {
             tx,
             stop,
+            volume,
+            muted,
             thread: Some(thread),
         })
     }
@@ -49,6 +59,20 @@ impl AudioPlayer {
     pub fn push(&self, packet: Vec<u8>) {
         // 100 packets ≈ 2 s of audio — drop beyond that (network burst).
         let _ = self.tx.send(packet);
+    }
+
+    /// Viewer-side gain 0.0..=1.0, applied in the playback callback.
+    pub fn set_volume(&self, v: f32) {
+        self.volume.store(
+            (v.clamp(0.0, 1.0) * 100.0).round() as u32,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Mute: the callback outputs silence; queued audio keeps draining
+    /// so unmuting resumes at the live position.
+    pub fn set_muted(&self, m: bool) {
+        self.muted.store(m, Ordering::Relaxed);
     }
 
     pub fn stop(&mut self) {
@@ -65,7 +89,12 @@ impl Drop for AudioPlayer {
     }
 }
 
-fn play_loop(rx: std::sync::mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>) -> Result<(), String> {
+fn play_loop(
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+) -> Result<(), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let mut decoder = Decoder::new(SampleRate::Hz48000, Channels::Mono)
@@ -98,6 +127,11 @@ fn play_loop(rx: std::sync::mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>) -> R
             .build_output_stream(
                 config, // cpal 0.18 takes the config by value
                 move |out: &mut [f32], _| {
+                    let gain = if muted.load(Ordering::Relaxed) {
+                        0.0
+                    } else {
+                        volume.load(Ordering::Relaxed) as f32 / 100.0
+                    };
                     let mut q = match queue.try_lock() {
                         Ok(q) => q,
                         Err(_) => {
@@ -114,12 +148,12 @@ fn play_loop(rx: std::sync::mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>) -> R
                     let have = q.len();
                     if prebuffered.load(Ordering::Relaxed) && have >= needed {
                         for (o, s) in out.iter_mut().zip(q.drain(..needed)) {
-                            *o = s;
+                            *o = s * gain;
                         }
                     } else {
                         if have > 0 && prebuffered.load(Ordering::Relaxed) {
                             for (o, s) in out.iter_mut().zip(q.drain(..have)) {
-                                *o = s;
+                                *o = s * gain;
                             }
                             out[have..].fill(0.0);
                         } else {
