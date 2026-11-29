@@ -262,10 +262,10 @@ fn resolve_render_device(
         let name = (|| -> Option<String> {
             let store = unsafe { dev.OpenPropertyStore(STGM_READ) }.ok()?;
             let mut pv = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
-            let out = if unsafe { pv.Anonymous.vt } == VT_LPWSTR
-                && !unsafe { pv.Anonymous.Anonymous.pwszVal }.is_null()
+            let out = if unsafe { pv.Anonymous.Anonymous.vt } == VT_LPWSTR
+                && !unsafe { pv.Anonymous.Anonymous.Anonymous.pwszVal }.is_null()
             {
-                unsafe { pv.Anonymous.Anonymous.pwszVal.to_string() }.ok()
+                unsafe { pv.Anonymous.Anonymous.Anonymous.pwszVal.to_string() }.ok()
             } else {
                 None
             };
