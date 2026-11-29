@@ -21,7 +21,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
+use rand::TryRng;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -47,7 +47,14 @@ const SESSION_INFO: &[u8] = b"opacusr-session-v1";
 /// broken, which is unrecoverable anyway).
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
-    rand::rngs::OsRng.fill_bytes(&mut out);
+    // rand 0.10 removed rand::rngs::OsRng; SysRng (a re-export of
+    // getrandom::SysRng) is the same OS entropy source, but fallible —
+    // rand_core 0.10 split infallible Rng (fill_bytes) from fallible
+    // TryRng (try_fill_bytes). The expect keeps the exact old failure
+    // semantics: OsRng::fill_bytes also panicked on OS-source failure.
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut out)
+        .expect("random source failure");
     out
 }
 

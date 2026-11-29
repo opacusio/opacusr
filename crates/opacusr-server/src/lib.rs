@@ -28,7 +28,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use rand::Rng;
+use rand::RngExt;
 use sha1::Sha1;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -115,10 +115,12 @@ pub struct Registry {
 
 /// Mint a random free id (the pre-0.14.0 behavior).
 fn mint_random(peers: &HashMap<PeerId, PeerHandle>) -> PeerId {
-    let mut rng = rand::thread_rng();
+    // rand 0.10: thread_rng() → rng(), Rng::gen_range → RngExt::random_range
+    // (RngExt is blanket-implemented for every Rng).
+    let mut rng = rand::rng();
     loop {
         let candidate: PeerId =
-            rng.gen_range(opacusr_proto::MIN_PEER_ID..=opacusr_proto::MAX_PEER_ID);
+            rng.random_range(opacusr_proto::MIN_PEER_ID..=opacusr_proto::MAX_PEER_ID);
         if !peers.contains_key(&candidate) {
             return candidate;
         }
