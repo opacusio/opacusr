@@ -68,18 +68,21 @@ pub fn acquire() -> bool {
     }
     // windows-sys 0.61: HANDLE is *mut c_void, which is !Send — the
     // isize-typed 0.52 handle crossed the thread boundary implicitly.
-    // The raw handle is a kernel-object id (the watcher thread now owns
-    // the event, nobody closes it before process exit), so moving the
-    // value is safe: wrap it in a Send newtype for the compiler.
-    struct SendHandle(windows_sys::Win32::Foundation::HANDLE);
-    unsafe impl Send for SendHandle {}
-    let event = SendHandle(event);
+    // A Send newtype wrapper does NOT work here: precise closure
+    // captures lift just the .0 field (still *mut c_void, still !Send),
+    // even when the whole wrapper is destructured inside the closure.
+    // So store the kernel-object id as a usize (Send) and restore the
+    // pointer inside the watcher thread — the exact shape the old
+    // isize-typed 0.52 handle had.
+    struct SendHandle(usize);
+    let event = SendHandle(event as usize);
     std::thread::Builder::new()
         .name("opacusr-show-watcher".into())
         .spawn(move || {
+            let event = event.0 as windows_sys::Win32::Foundation::HANDLE;
             loop {
                 let r = unsafe {
-                    windows_sys::Win32::System::Threading::WaitForSingleObject(event.0, 0xFFFF_FFFF)
+                    windows_sys::Win32::System::Threading::WaitForSingleObject(event, 0xFFFF_FFFF)
                 };
                 if r != windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
                     // WAIT_FAILED (handle closed at process teardown) —
