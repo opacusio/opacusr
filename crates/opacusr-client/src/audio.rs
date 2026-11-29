@@ -77,7 +77,9 @@ fn play_loop(rx: std::sync::mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>) -> R
         .default_output_device()
         .ok_or_else(|| "no output device".to_string())?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
-    let out_rate = supported.sample_rate().0;
+    // cpal 0.18: sample_rate() returns the SampleRate alias, which is a
+    // plain u32 (no newtype `.0` anymore).
+    let out_rate = supported.sample_rate();
     let out_channels = supported.channels() as usize;
 
     // Decoded samples in the OUTPUT format (interleaved f32).
@@ -89,12 +91,12 @@ fn play_loop(rx: std::sync::mpsc::Receiver<Vec<u8>>, stop: Arc<AtomicBool>) -> R
         let prebuffered = prebuffered.clone();
         let config = cpal::StreamConfig {
             channels: out_channels as u16,
-            sample_rate: cpal::SampleRate(out_rate),
+            sample_rate: out_rate, // SampleRate is a u32 alias in cpal 0.18
             buffer_size: cpal::BufferSize::Default,
         };
         device
             .build_output_stream(
-                &config,
+                config, // cpal 0.18 takes the config by value
                 move |out: &mut [f32], _| {
                     let mut q = match queue.try_lock() {
                         Ok(q) => q,
