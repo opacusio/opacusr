@@ -1,0 +1,137 @@
+name: driver
+
+# The OpacusR IddCx virtual-display driver (driver/iddcx/): build the
+# UMDF package in the EWDK, test-sign it with an ephemeral CI certificate
+# and ship the opacusrvdd-testsigned-x64 artifact (inf/dll/cat/cer/exe +
+# the install/uninstall helpers + README). UMDF-only, so no test-signing
+# boot mode is needed on the target machine. Production attestation
+# signing (EV cert via the Hardware Dev Center) is a release-distribution
+# follow-up — the test-signed artifact stays CI-only and is NOT attached
+# to releases.
+on:
+  push:
+    paths:
+      - driver/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The stable EWDK ISO (VS 2026 Build Tools / WDK 28000). A repo
+  # variable EWDK_ISO_URL pins an older ISO when a fwlink refresh breaks
+  # the build.
+  EWDK_ISO_URL: ${{ vars.EWDK_ISO_URL || 'https://go.microsoft.com/fwlink/?linkid=2388321' }}
+
+jobs:
+  opacusrvdd:
+    name: IddCx build + test-sign
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the EWDK ISO
+        shell: pwsh
+        run: |
+          Write-Host "EWDK source: $env:EWDK_ISO_URL"
+          curl.exe -L --fail --retry 5 --retry-delay 10 -o EWDK.iso "$env:EWDK_ISO_URL"
+          if ($LASTEXITCODE -ne 0) { throw "EWDK download failed" }
+          Get-Item EWDK.iso | Select-Object Name, @{n='GB';e={[math]::Round($_.Length/1GB,2)}}
+
+      - name: Mount the EWDK ISO
+        shell: pwsh
+        run: |
+          Mount-DiskImage -ImagePath "$PWD\EWDK.iso" -StorageType ISO
+          # The volume object can lag the mount by a few seconds — poll
+          # for a drive letter instead of trusting the first Get-Volume.
+          $drive = $null
+          for ($i = 0; $i -lt 30 -and -not $drive; $i++) {
+            Start-Sleep -Seconds 2
+            $drive = (Get-DiskImage -ImagePath "$PWD\EWDK.iso" | Get-Volume).DriveLetter
+          }
+          if (-not $drive) { throw "mounted ISO produced no drive letter" }
+          Write-Host "EWDK mounted at ${drive}:"
+          "EWDK_DRIVE=${drive}" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Stamp DriverVer (build date + run number)
+        shell: pwsh
+        run: |
+          # The catalog hashes the final .inf, so the stamp must land
+          # before inf2cat. inf2cat also rejects an empty DriverVer.
+          $inf = 'driver/iddcx/driver/opacusrvdd.inf'
+          $ver = '1.0.{0}' -f $env:GITHUB_RUN_NUMBER
+          $stamp = 'DriverVer={0},{1}' -f (Get-Date -Format 'MM/dd/yyyy'), $ver
+          (Get-Content $inf -Raw) -replace '(?m)^DriverVer=.*$', $stamp | Set-Content $inf -NoNewline
+          Write-Host "stamped: $stamp"
+
+      - name: Build, sign, package (one step — the EWDK env does not survive steps)
+        shell: cmd
+        run: |
+          rem Launch the EWDK build environment (layout drifted between
+          rem releases — try the known launchers in order).
+          if exist "%EWDK_DRIVE%:\BuildLab\SetupBuildEnv.cmd" call "%EWDK_DRIVE%:\BuildLab\SetupBuildEnv.cmd"
+          if exist "%EWDK_DRIVE%:\SetupBuildEnv.cmd" call "%EWDK_DRIVE%:\SetupBuildEnv.cmd"
+          if exist "%EWDK_DRIVE%:\LaunchBuildEnv.cmd" call "%EWDK_DRIVE%:\LaunchBuildEnv.cmd"
+          where msbuild || (echo msbuild not on PATH after the launcher && exit /b 1)
+
+          rem Build the UMDF driver + the activator (x64). inf2cat is
+          rem disabled here — the cat is made AFTER the DriverVer stamp
+          rem and AFTER the dll signature, in the flat package dir.
+          msbuild driver\iddcx\opacusrvdd.sln /m /p:Configuration=Release /p:Platform=x64 /p:EnableInf2Cat=false
+          if errorlevel 1 exit /b 1
+
+          rem Locate the build products (the vcxproj output tree moves
+          rem between VS versions — glob instead of hardcoding).
+          for /f "delims=" %%f in ('dir /s /b opacusrvdd.dll ^| findstr /i "x64 Release"') do set "DLL=%%f"
+          for /f "delims=" %%f in ('dir /s /b opacusrvdd-activate.exe ^| findstr /i "x64 Release"') do set "EXE=%%f"
+          if not defined DLL (echo opacusrvdd.dll not found && exit /b 1)
+          if not defined EXE (echo opacusrvdd-activate.exe not found && exit /b 1)
+          echo DLL=%DLL%
+          echo EXE=%EXE%
+
+          rem Flat package dir: everything pnputil needs side by side.
+          mkdir package
+          copy /y driver\iddcx\driver\opacusrvdd.inf package\ >nul
+          copy /y "%DLL%" package\opacusrvdd.dll >nul
+          copy /y "%EXE%" package\opacusrvdd-activate.exe >nul
+
+          rem Ephemeral self-signed code-signing cert (CI-only trust, the
+          rem .cer rides in the artifact for the target machine's stores).
+          powershell -NoProfile -Command ^
+            "$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=opacusr test signing' -KeyUsage DigitalSignature -FriendlyName 'opacusrvdd test' -CertStoreLocation Cert:\CurrentUser\My; Export-Certificate -Cert $c -FilePath package\opacusrvdd-test.cer"
+          if errorlevel 1 exit /b 1
+          for /f "delims=" %%f in ('dir /b package\opacusrvdd-test.cer') do echo cert: %%f
+
+          rem Sign the dll, then make the catalog from the signed package,
+          rem then sign the catalog itself.
+          signtool sign /fd SHA256 /a /q package\opacusrvdd.dll
+          if errorlevel 1 exit /b 1
+          inf2cat /driver:package /os:10_X64
+          if errorlevel 1 exit /b 1
+          signtool sign /fd SHA256 /a /q package\opacusrvdd.cat
+          if errorlevel 1 exit /b 1
+
+      - name: Collect the package (helpers + README ride along)
+        shell: pwsh
+        run: |
+          Copy-Item driver/iddcx/install-test.ps1, driver/iddcx/uninstall-test.ps1, driver/iddcx/README.md -Destination package/
+          Get-ChildItem package | Format-Table Name, Length
+
+      - name: SHA256SUMS
+        shell: pwsh
+        run: |
+          Push-Location package
+          $lines = Get-ChildItem -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content SHA256SUMS -Encoding ascii
+          Get-Content SHA256SUMS
+          Pop-Location
+
+      - name: Upload opacusrvdd-testsigned-x64
+        uses: actions/upload-artifact@v7
+        with:
+          name: opacusrvdd-testsigned-x64
+          path: package/
+          if-no-files-found: error

@@ -99,12 +99,19 @@ mechanisms, picked per session with fail-open degradation:
   activity also wakes it — combine with `lock_input`). Fail-open: when
   the platform cannot blank (Wayland, headless) the session continues
   unblanked with a notice. Both mechanisms are fail-open and crash-safe.
-- **Windows**: installing any IddCx virtual-display driver (driver signing
-  / test-signing is its own workstream — see docs/roadmap.md) puts an extra
-  monitor into the normal screen list; the viewer can switch to it
-  mid-session and v1 blanking composes with it (dark physical monitors,
-  session on the virtual monitor). Automatic prefer-the-virtual-monitor
-  logic rides on that driver workstream.
+- **Windows**: the opacusr IddCx virtual-display driver (`driver/iddcx/`,
+  built and test-signed by the `driver.yml` workflow) puts an "opacusr
+  Virtual Display Adapter" monitor into the normal screen list. With
+  privacy mode on and `privacy_display != "off"` the agent captures that
+  monitor automatically (the adapter description carries the opacusr
+  brand; foreign IddCx drivers are NEVER auto-preferred) — the session
+  runs on the virtual monitor while the physical screens stay live, and
+  v1 blanking stays the fallback when the driver is not installed or the
+  monitor is not attached. Foreign IddCx drivers still just appear as
+  extra selectable screens; a Windows host without any virtual monitor
+  gets v1 blanking as usual. Production attestation signing (EV cert via
+  the Hardware Dev Center) is the release-distribution follow-up — the
+  test-signed artifact stays CI-only.
 
 ## Headless / CI usage
 

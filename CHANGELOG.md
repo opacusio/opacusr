@@ -45,11 +45,66 @@ SemVer-ish (breaking protocol changes bump the minor until 1.0).
   enigo → проверка `QueryPointer` независимым X11-соединением),
   парсер `privacy_display` (+2 в config). Пропускаются на системах без
   `Xvfb`.
-- **Windows/macOS**: без драйвера виртуального дисплея остаётся
-  v1-гашение; установка любого IddCx-драйвера добавляет монитор в
-  обычный список экранов (зритель переключается в него, v1-гашение
-  сочетается). Сам драйвер (подписание/тестовый режим) — отдельный
-  эпик, см. docs/roadmap.md; детали в docs/platforms.md.
+- **Windows/macOS**: на macOS остаётся v1-гашение; на Windows виртуальный
+  дисплей даёт собственный IddCx-драйвер opacusr (см. секцию ниже) — без
+  него остаётся v1-гашение. Сторонние IddCx-драйверы по-прежнему просто
+  добавляют монитор в обычный список экранов.
+
+### Драйвер — Windows IddCx виртуальный дисплей opacusr (M1, завершение privacy-эпика)
+
+- **Драйвер в репо** (`driver/iddcx/`): UMDF/IddCx-драйвер, vendored из
+  Microsoft IddSample (Windows-driver-samples video/IndirectDisplay, MIT,
+  копирайт-заголовки сохранены; генератор `scripts/ckpt_iddcx_driver.py`
+  применяет трансформации с exact-match-проверками — дрейф upstream громко
+  обрывает генерацию вместо молча неверного результата). Один
+  OpacusR-монитор вместо трёх сэмпловых: сгенерированный EDID с
+  проверкой контрольной суммы (1.4, digital, sRGB-хроматичности,
+  597x336 мм, имя "OpacusR VDD", DTD 1920x1080@60 @ 148.5 МГц,
+  CEA-861-blanking) — раскладка байтов DTD зафиксирована эмпирически,
+  декодированием двух РЕАЛЬНЫХ EDID мониторов из upstream-сэмпла (Dell
+  2560x1440, Lenovo 3840x2160). Брендинг: opacusrvdd.inf/.dll/.cat,
+  описание адаптера "opacusr Virtual Display Adapter" (INF DriverDesc —
+  именно по нему агент узнаёт виртуальный монитор), собственный WPP-GUID
+  трассировки. INF: выделенный DeviceGroupId opacusrvddGroup (пул
+  UMDF-хостов — падение драйвера не валит чужие UMDF-устройства),
+  hw-id Root/opacusrvdd + opacusrvdd.
+- **Активатор** `opacusrvdd-activate.exe` (из IddSampleApp): по умолчанию
+  сэмпловый SWD-поток (монитор живёт, пока работает процесс); новый
+  режим `--persist` — постоянный root-devnode ROOT\OPACUSRVDD\0000 через
+  SetupDiCreateDeviceInfo + DIF_REGISTERDEVICE (канонический
+  devcon-рецепт) — монитор переживает перезагрузки, helper-процесс не
+  нужен; для него в проект добавлен setupapi.lib.
+- **CI** `.github/workflows/driver.yml` (windows-2022, push по driver/**
+  + workflow_dispatch): EWDK ISO (stable fwlink 2388321, VS 2026 Build
+  Tools / WDK 28000; repo-переменная EWDK_ISO_URL перекрывает) →
+  Mount-DiskImage (ретрай буквы диска) → SetupBuildEnv + msbuild
+  opacusrvdd.sln /p:Platform=x64 /p:EnableInf2Cat=false → locate dll/exe
+  → плоский package-каталог → штамп DriverVer (дата сборки + номер
+  прогона) → эфемерный самоподписанный CodeSigningCert → signtool
+  подписывает dll → inf2cat 10_X64 → подпись cat → SHA256SUMS → артефакт
+  opacusrvdd-testsigned-x64 (inf/dll/cat/cer/exe/install-uninstall
+  скрипты/README). Только UMDF ⇒ режим test-signing загрузки НЕ нужен;
+  install-test.ps1 (от администратора) кладёт сертификат в Trusted Root +
+  Trusted Publishers, делает pnputil /add-driver и запускает активатор
+  --persist; uninstall-test.ps1 снимает узел/пакет/сертификат.
+- **Авто-предпочтение на стороне агента** (то самое «automatic
+  privacy-mode preference» из roadmap): opacusr-capture::dxgi читает
+  описание адаптера по каждому выводу (GetDesc1, clone per output — урок
+  E0382); новый opacusr-capture::virtual_monitor (cfg windows) с чистым
+  бренд-матчером is_opacusr_virtual_display (простая case-insensitive
+  подстрока "opacusr" — чужие IddCx-драйверы НИКОГДА не выбираются
+  автоматически) + virtual_monitor_capture() (DxgiCapture на виртуальном
+  выводе); в service.rs spawn_host добавлена cfg(windows)-ветка,
+  зеркалящая Linux-Xvfb: privacy_mode on + pref != Off →
+  virtual_monitor_capture() → notice "privacy mode: session runs on the
+  opacusr virtual display", неудача → честный notice + откат к v1-гашению;
+  session_privacy_blank и cfg-оверрайд privacy_mode теперь покрывают
+  linux И windows; privacy_display = off форсирует v1 и на Windows.
+  2 теста матчера (наш совпадает; GPU/Microsoft-сэмпл/пустое — нет) едут
+  на windows-CI-ноге.
+- **Продакшн-подписание** — attestation с EV-сертификатом через Hardware
+  Dev Center — отдельный релизный follow-up; тестовый артефакт остаётся
+  CI-only и к релизам НЕ прикладывается.
 
 ### Сессия — H.264 incremental/region encode: на порядок меньше CPU хоста на статичных экранах (M1, протокол v11)
 

@@ -20,3 +20,5 @@ Thumbs.db
 !download/*.zip
 # local one-off helper scripts
 *.ps1
+# ...except the driver-package install helpers (they ship with the artifact)
+!driver/iddcx/*.ps1

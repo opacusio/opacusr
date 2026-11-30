@@ -1,0 +1,78 @@
+;
+; opacusrvdd.inf — OpacusR virtual display adapter (IddCx UMDF driver).
+; Vendored from the Microsoft IddSample INF and adapted; see
+; driver/iddcx/README.md for the build / test-signing / install workflow.
+;
+
+[Version]
+PnpLockDown=1
+Signature="$Windows NT$"
+ClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Class = Display
+ClassVer = 2.0
+Provider=%ManufacturerName%
+CatalogFile=opacusrvdd.cat
+; CI stamps the build date + run number before inf2cat (the catalog
+; hashes the final .inf, so the stamp must precede it).
+DriverVer=
+
+[Manufacturer]
+%ManufacturerName%=Standard,NT$ARCH$.10.0...22000
+
+[Standard.NT$ARCH$.10.0...22000]
+%DeviceName%=OpacusVdd_Install, Root\opacusrvdd
+%DeviceName%=OpacusVdd_Install, opacusrvdd
+
+[SourceDisksFiles]
+opacusrvdd.dll=1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+; =================== UMDF Device ==================================
+
+[OpacusVdd_Install.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=UMDriverCopy
+
+[OpacusVdd_Install.NT.hw]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+AddReg = OpacusVdd_HardwareDeviceSettings
+
+[OpacusVdd_HardwareDeviceSettings]
+HKR,, "UpperFilters",  %REG_MULTI_SZ%, "IndirectKmd"
+; A dedicated group pools the UMDF host process away from other UMDF
+; drivers (a driver crash cannot take unrelated UMDF devices down).
+HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "opacusrvddGroup"
+
+[OpacusVdd_Install.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+
+[OpacusVdd_Install.NT.Wdf]
+UmdfService=opacusrvdd,opacusrvdd_Install
+UmdfServiceOrder=opacusrvdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[opacusrvdd_Install]
+UmdfLibraryVersion=$UMDFVERSION$
+ServiceBinary=%12%\UMDF\opacusrvdd.dll
+UmdfExtensions = IddCx0102
+
+[DestinationDirs]
+UMDriverCopy=12,UMDF ; copy to drivers\umdf
+
+[UMDriverCopy]
+opacusrvdd.dll
+
+; =================== Generic ==================================
+
+[Strings]
+ManufacturerName="opacusio"
+DiskName = "OpacusR Virtual Display Installation Disk"
+DeviceName="opacusr Virtual Display Adapter"
+
+REG_MULTI_SZ  = 0x00010000
+REG_SZ        = 0x00000000

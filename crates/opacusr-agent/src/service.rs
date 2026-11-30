@@ -828,9 +828,9 @@ impl AgentService {
         let demo = self.demo;
         let capture_backend = self.cfg.capture.clone();
         let spawn_events = self.events.clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let privacy_pref = crate::config::PrivacyDisplayPref::parse(&self.cfg.privacy_display);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = &self.cfg.privacy_display;
         tokio::spawn(async move {
             // Privacy mode v2 (Linux/X11): prefer a dedicated Xvfb virtual
@@ -887,14 +887,45 @@ impl AgentService {
                 }
                 None => None,
             };
-            #[cfg(not(target_os = "linux"))]
+            // Privacy mode v2 (Windows): prefer the opacusr IddCx virtual
+            // display — the session runs on the virtual monitor the
+            // opacusr driver reports, the physical screens stay live.
+            // Blanking (v1) stays the fallback when the driver is not
+            // installed / the monitor is not attached. privacy_display =
+            // off forces v1 here too.
+            #[cfg(target_os = "windows")]
+            let privacy_capture: Option<Box<dyn ScreenCapture>> = if !demo
+                && host.cfg.privacy_mode
+                && privacy_pref != crate::config::PrivacyDisplayPref::Off
+            {
+                match opacusr_capture::virtual_monitor::virtual_monitor_capture() {
+                    Ok(c) => {
+                        let _ = spawn_events.send(AgentEvent::Notice(
+                            "privacy mode: session runs on the opacusr virtual display — physical screens stay live".into(),
+                        ));
+                        Some(c)
+                    }
+                    Err(e) => {
+                        let _ = spawn_events.send(AgentEvent::Notice(format!(
+                            "privacy: opacusr virtual display unavailable ({e}); physical displays will be blanked instead"
+                        )));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let privacy_capture: Option<Box<dyn ScreenCapture>> = None;
 
             // Effective v1 blank flag: false when the virtual display took
             // the session (the physical screens stay live); otherwise the
-            // configured privacy_mode as before.
-            #[cfg(target_os = "linux")]
-            let session_privacy_blank = if virtual_display.is_some() {
+            // configured privacy_mode as before. privacy_capture is Some
+            // exactly when the virtual monitor serves the session — on
+            // Linux that coincides with virtual_display.is_some() (the
+            // capture-on-virtual-display failure resets both).
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let session_privacy_blank = if privacy_capture.is_some() {
                 false
             } else {
                 host.cfg.privacy_mode
@@ -967,7 +998,7 @@ impl AgentService {
             // display is serving it). The virtual display guard must stay
             // alive for the whole session — it is dropped when this task
             // ends, right after the session tears down.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             let host = {
                 let mut h = host;
                 h.cfg.privacy_mode = session_privacy_blank;

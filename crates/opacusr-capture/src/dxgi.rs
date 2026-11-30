@@ -38,6 +38,10 @@ use crate::{bgra_to_rgba, CaptureError, Frame};
 #[derive(Debug, Clone)]
 struct DxgiOutput {
     name: String,
+    /// Adapter (vendor) description the output hangs off — the IddCx
+    /// indirect adapter for a virtual monitor carries the driver brand
+    /// here (see [`crate::virtual_monitor`]).
+    adapter: String,
     /// `true` when the monitor contains the origin (taskbar / primary).
     primary: bool,
     /// Top-left of the monitor in virtual-screen coordinates (cursor
@@ -76,6 +80,14 @@ fn enumerate_outputs() -> Result<Vec<(IDXGIOutput, DxgiOutput)>, CaptureError> {
             Ok(a) => a,
             Err(_) => break, // DXGI_ERROR_NOT_FOUND → done
         };
+        let adapter_desc = unsafe { adapter.GetDesc1() }.map_err(err)?;
+        let adapter_brand = String::from_utf16_lossy(
+            &adapter_desc.Description[..adapter_desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(128)],
+        );
         let mut output_j = 0u32;
         loop {
             let output: IDXGIOutput = match unsafe { adapter.EnumOutputs(output_j) } {
@@ -94,6 +106,9 @@ fn enumerate_outputs() -> Result<Vec<(IDXGIOutput, DxgiOutput)>, CaptureError> {
                     output,
                     DxgiOutput {
                         name,
+                        // Clone per output: every list entry owns its copy
+                        // (a moved value would trip E0382 on output 2+).
+                        adapter: adapter_brand.clone(),
                         primary,
                         origin_x: rc.left,
                         origin_y: rc.top,
@@ -178,6 +193,16 @@ impl DxgiCapture {
 
     fn drop_duplication(&mut self) {
         self.duplication = None;
+    }
+
+    /// Index of the opacusr virtual-monitor output — the output whose
+    /// adapter description carries the opacusr brand (the IddCx indirect
+    /// adapter of the driver in driver/iddcx/). `None` when the driver is
+    /// not installed or its monitor is not attached to the desktop.
+    pub fn virtual_output_index(&self) -> Option<usize> {
+        self.outputs
+            .iter()
+            .position(|o| crate::virtual_monitor::is_opacusr_virtual_display(&o.adapter))
     }
 }
 

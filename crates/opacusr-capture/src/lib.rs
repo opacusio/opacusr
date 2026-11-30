@@ -45,6 +45,12 @@ pub mod wayland_layout;
 #[cfg(all(target_os = "linux", feature = "x11"))]
 pub mod virtual_display;
 
+/// Privacy mode v2 (Windows): capture the opacusr IddCx virtual monitor
+/// (driver/iddcx/) — the session runs on the virtual screen, the
+/// physical monitors stay live.
+#[cfg(windows)]
+pub mod virtual_monitor;
+
 #[cfg(any(
     target_os = "android",
     target_os = "ios",
