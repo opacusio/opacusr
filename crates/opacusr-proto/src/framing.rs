@@ -199,6 +199,47 @@ mod tests {
     }
 
     #[test]
+    fn codec_id_discriminants_stay_stable_and_av1_round_trips() {
+        // CodecId::Av1 was APPENDED (v10): Jpeg/H264 keep their wire
+        // discriminants, so a v10 peer naming the new codec can never
+        // corrupt an older variant's meaning.
+        // raw bincode serde encode of the enum: one varint discriminant byte
+        let raw = |c: CodecId| bincode::serde::encode_to_vec(c, bincode_config()).unwrap();
+        assert_eq!(raw(CodecId::Jpeg), vec![0]);
+        assert_eq!(raw(CodecId::H264), vec![1]);
+        assert_eq!(raw(CodecId::Av1), vec![2]);
+
+        // a SessionAccept naming Av1 survives a wire round trip
+        let accept = Message::SessionAccept(SessionAccept {
+            screen_w: 1280,
+            screen_h: 720,
+            codec: CodecId::Av1,
+            fps_hint: 10,
+            view_only: false,
+            screens: Vec::new(),
+            audio_available: false,
+            recording: false,
+            tunnel: false,
+        });
+        let back = decode_message(&encode_message(&accept).unwrap()).unwrap();
+        assert!(matches!(back, Message::SessionAccept(a) if a.codec == CodecId::Av1));
+
+        // and a VideoFrame carrying the new codec id
+        let vf = Message::VideoFrame(VideoFrame {
+            seq: 7,
+            width: 320,
+            height: 200,
+            keyframe: false,
+            codec: CodecId::Av1,
+            data: vec![1, 2, 3],
+        });
+        let back = decode_message(&encode_message(&vf).unwrap()).unwrap();
+        assert!(
+            matches!(back, Message::VideoFrame(f) if f.codec == CodecId::Av1 && f.data == vec![1, 2, 3])
+        );
+    }
+
+    #[test]
     fn decoder_rejects_absurd_length() {
         let mut dec = FrameDecoder::new();
         let mut frame = vec![Channel::Control.tag()];

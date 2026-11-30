@@ -100,7 +100,8 @@ pub struct AgentConfig {
     /// behind strict firewalls the transport ladder lands on the relay.
     pub proxy: String,
     /// Video codec: `auto` (H.264 when built with it, else JPEG), `jpeg`,
-    /// or `h264` (falls back to JPEG when the feature is compiled out).
+    /// `h264`, or `av1` (falls back like `auto` when the feature is
+    /// compiled out; see docs/codecs.md for the AV1 trade-offs).
     pub codec: String,
     /// Synchronize the clipboard with connected viewers (both directions).
     pub clipboard_sync: bool,

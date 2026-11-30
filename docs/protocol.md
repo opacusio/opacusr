@@ -102,7 +102,7 @@ Serialized with bincode over the framed channels. Grouped by purpose:
 
 | Message | Fields | Notes |
 | --- | --- | --- |
-| `VideoFrame` | `seq:u64`, `width`, `height`, `keyframe:bool`, `codec: CodecId`, `data` | Media channel; `CodecId::Jpeg` or `CodecId::H264` (v0.2+) |
+| `VideoFrame` | `seq:u64`, `width`, `height`, `keyframe:bool`, `codec: CodecId`, `data` | Media channel; `CodecId::Jpeg`, `CodecId::H264` (v0.2+) or `CodecId::Av1` (v10; opt-in `codec = "av1"` — the variant was appended, so older discriminants are stable, and the strict proto-version handshake keeps pre-v10 peers from ever receiving it) |
 
 ### Audio (v0.3+)
 

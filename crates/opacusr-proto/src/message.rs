@@ -14,13 +14,18 @@ pub struct CryptoEnvelope {
 }
 
 /// Protocol codec negotiated for the video stream. v0.1 ships JPEG full
-/// frames; v0.2 adds H.264 (Cisco OpenH264). New variants must be appended
-/// so bincode discriminants stay stable across versions.
+/// frames; v0.2 adds H.264 (Cisco OpenH264); v0.19 adds AV1 (rav1e/rav1d).
+/// New variants must be appended so bincode discriminants stay stable
+/// across versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecId {
     Jpeg,
     /// H.264 via the BSD-licensed Cisco OpenH264 implementation.
     H264,
+    /// AV1 via the pure-Rust rav1e encoder / rav1d decoder pair. Pipelined:
+    /// the encoder holds a lookahead window, so a stream starts a few frames
+    /// behind the capture. Opt-in (`codec = "av1"` in agent.toml).
+    Av1,
 }
 
 /// Modifier-key bitmask for [`KeyEvent`].

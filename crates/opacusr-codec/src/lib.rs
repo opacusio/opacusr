@@ -3,19 +3,26 @@
 //! JPEG: self-contained full-frame pipeline (quality 1..=100), testable
 //! everywhere. H.264 (feature `h264`, on by default): Cisco OpenH264 with
 //! inter-frame prediction, screen-content tuning and RGBA↔I420 conversion.
-//! The [`VideoEncoder`] / [`VideoDecoder`] traits remain the extension
-//! point for VP9/AV1 (docs/roadmap.md).
+//! AV1 (feature `av1`, on by default): pure-Rust rav1e/rav1d pair, opt-in
+//! via `codec = "av1"` — pipelined encoder, see [`av1`] and docs/codecs.md.
 
 use opacusr_capture::Frame;
 use opacusr_proto::message::CodecId;
 use thiserror::Error;
 
+pub mod yuv;
+
+#[cfg(feature = "av1")]
+pub mod av1;
 #[cfg(feature = "h264")]
 pub mod h264;
 
 /// `true` when this binary can encode/decode H.264 (feature `h264`).
 /// Transport layers use it to decide which [`CodecId`] to announce.
 pub const H264_AVAILABLE: bool = cfg!(feature = "h264");
+
+/// `true` when this binary can encode/decode AV1 (feature `av1`).
+pub const AV1_AVAILABLE: bool = cfg!(feature = "av1");
 
 /// Codec failures.
 #[derive(Debug, Error)]
@@ -29,8 +36,14 @@ pub enum CodecError {
 }
 
 /// Frame → compressed bytes.
+///
+/// `Ok(None)` = nothing to send this tick: pipelined encoders (AV1/rav1e)
+/// return it while their internal window fills after construction or a
+/// quality/size rebuild. Callers skip the wire frame without an error —
+/// the stream's first emitted packet is a keyframe, so the decoder is
+/// never orphaned. JPEG and H.264 never return `Ok(None)`.
 pub trait VideoEncoder: Send {
-    fn encode(&mut self, frame: &Frame, quality: u8) -> Result<Vec<u8>, CodecError>;
+    fn encode(&mut self, frame: &Frame, quality: u8) -> Result<Option<Vec<u8>>, CodecError>;
     fn codec(&self) -> CodecId;
 }
 
@@ -54,6 +67,16 @@ pub fn make_pair(codec: CodecId) -> (Box<dyn VideoEncoder>, Box<dyn VideoDecoder
             tracing::warn!(target: "opacusr", "H.264 requested but built without the `h264` feature; falling back to JPEG");
             (Box::new(JpegEncoder), Box::new(JpegDecoder))
         }
+        #[cfg(feature = "av1")]
+        CodecId::Av1 => (
+            Box::new(av1::Av1Encoder::new()),
+            Box::new(av1::Av1Decoder::new()),
+        ),
+        #[cfg(not(feature = "av1"))]
+        CodecId::Av1 => {
+            tracing::warn!(target: "opacusr", "AV1 requested but built without the `av1` feature; falling back to JPEG");
+            (Box::new(JpegEncoder), Box::new(JpegDecoder))
+        }
     }
 }
 
@@ -66,7 +89,7 @@ pub fn make_pair(codec: CodecId) -> (Box<dyn VideoEncoder>, Box<dyn VideoDecoder
 pub struct JpegEncoder;
 
 impl VideoEncoder for JpegEncoder {
-    fn encode(&mut self, frame: &Frame, quality: u8) -> Result<Vec<u8>, CodecError> {
+    fn encode(&mut self, frame: &Frame, quality: u8) -> Result<Option<Vec<u8>>, CodecError> {
         let quality = quality.clamp(1, 100);
         // JPEG has no alpha: fold RGBA onto RGB.
         let px = frame.width as usize * frame.height as usize;
@@ -91,7 +114,7 @@ impl VideoEncoder for JpegEncoder {
             image::ExtendedColorType::Rgb8,
         )
         .map_err(|e| CodecError::Encode(e.to_string()))?;
-        Ok(out)
+        Ok(Some(out))
     }
 
     fn codec(&self) -> CodecId {
@@ -143,7 +166,7 @@ mod tests {
         let frame = gradient(320, 200);
         let mut enc = JpegEncoder;
         let mut dec = JpegDecoder;
-        let bytes = enc.encode(&frame, 75).unwrap();
+        let bytes = enc.encode(&frame, 75).unwrap().unwrap();
         assert!(!bytes.is_empty());
         let back = dec.decode(&bytes, frame.width, frame.height).unwrap();
         assert_eq!((back.width, back.height), (320, 200));
@@ -165,8 +188,8 @@ mod tests {
     fn quality_affects_size() {
         let frame = gradient(512, 512);
         let mut enc = JpegEncoder;
-        let hi = enc.encode(&frame, 95).unwrap();
-        let lo = enc.encode(&frame, 25).unwrap();
+        let hi = enc.encode(&frame, 95).unwrap().unwrap();
+        let lo = enc.encode(&frame, 25).unwrap().unwrap();
         assert!(lo.len() < hi.len(), "low quality must compress better");
     }
 

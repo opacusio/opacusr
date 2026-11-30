@@ -16,6 +16,8 @@ Status per platform for **main** (post-0.17.0). The transport, protocol, crypto,
 
 Every platform compiles the full workspace; capture/input differences are isolated behind traits in `opacusr-capture` and `opacusr-input`, so a missing backend degrades to the deterministic `test-source` / `NullInjector` pair instead of failing the build.
 
+Video codecs are platform-independent too: JPEG (`image` crate), H.264 (vendored Cisco OpenH264, compiled by `cc` on every target) and AV1 (pure-Rust rav1e/rav1d, no C toolchain or asm — portable builds everywhere, including the android NDK and iOS). AV1 is opt-in via `codec = "av1"`; the evaluation numbers and pipeline semantics (windowed encoder, `Ok(None)` warm-up ticks) live in [codecs.md](codecs.md).
+
 ## Linux
 
 - **Capture:** `x11rb::connect` + `GetImage` over a RandR monitor rect; monitors are enumerated via RandR `get_monitors` (primary first), switching mid-session is supported. BGRA→RGBA conversion and nearest-neighbor downscale (`resize_nearest`) are applied in-crate. Requires `libx11-dev`, `libxi-dev` and `libasound2-dev` at build time (Debian/Ubuntu names).

@@ -95,23 +95,36 @@ pub enum CodecChoice {
     Auto,
     Jpeg,
     H264,
+    /// AV1 via rav1e/rav1d (opt-in `codec = "av1"`); see docs/codecs.md.
+    Av1,
 }
 
 impl CodecChoice {
-    /// Parse the config value (`auto` | `jpeg` | `h264`); anything else → auto.
+    /// Parse the config value (`auto` | `jpeg` | `h264` | `av1`); anything
+    /// else → auto.
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "jpeg" => Self::Jpeg,
             "h264" | "h.264" => Self::H264,
+            "av1" | "aom" => Self::Av1,
             _ => Self::Auto,
         }
     }
 
-    /// The codec actually streamed by this build.
+    /// The codec actually streamed by this build. An explicitly configured
+    /// codec that this binary was built without falls back like `auto`.
     pub fn resolve(self) -> CodecId {
-        match (self, opacusr_codec::H264_AVAILABLE) {
-            (Self::Jpeg, _) | (_, false) => CodecId::Jpeg,
-            (Self::Auto, true) | (Self::H264, true) => CodecId::H264,
+        match self {
+            Self::Jpeg => CodecId::Jpeg,
+            Self::H264 if opacusr_codec::H264_AVAILABLE => CodecId::H264,
+            Self::Av1 if opacusr_codec::AV1_AVAILABLE => CodecId::Av1,
+            Self::Auto | Self::H264 | Self::Av1 => {
+                if opacusr_codec::H264_AVAILABLE {
+                    CodecId::H264
+                } else {
+                    CodecId::Jpeg
+                }
+            }
         }
     }
 }
@@ -550,7 +563,7 @@ async fn run_session(
                         } else { frame };
                         let t_encode = std::time::Instant::now();
                         match encoder.encode(&frame, quality) {
-                            Ok(data) => {
+                            Ok(Some(data)) => {
                                 encode_ms = ewma_ms(encode_ms, t_encode.elapsed().as_millis() as f32);
                                 seq += 1;
                                 let still_on = recorder
@@ -580,6 +593,12 @@ async fn run_session(
                                     data,
                                 });
                                 session.send_msg(&msg).await?;
+                            }
+                            Ok(None) => {
+                                // pipelined encoder warm-up (AV1): the
+                                // window is filling, skip this capture tick
+                                // without touching the wire or the recorder
+                                encode_ms = ewma_ms(encode_ms, t_encode.elapsed().as_millis() as f32);
                             }
                             Err(e) => { let _ = events.send(HostEvent::Notice(format!("encode: {e}"))); }
                         }
@@ -1235,4 +1254,38 @@ fn set_clipboard_image(width: u32, height: u32, rgba: &[u8]) {
     }
     #[allow(unused_variables)]
     let _ = (width, height, rgba);
+}
+
+#[cfg(test)]
+mod codec_choice_tests {
+    use super::*;
+
+    #[test]
+    fn parse_knows_av1() {
+        assert_eq!(CodecChoice::parse("av1"), CodecChoice::Av1);
+        assert_eq!(CodecChoice::parse(" AV1 "), CodecChoice::Av1);
+        assert_eq!(CodecChoice::parse("h264"), CodecChoice::H264);
+        assert_eq!(CodecChoice::parse("h.264"), CodecChoice::H264);
+        assert_eq!(CodecChoice::parse("jpeg"), CodecChoice::Jpeg);
+        assert_eq!(CodecChoice::parse("vp9"), CodecChoice::Auto);
+        assert_eq!(CodecChoice::parse(""), CodecChoice::Auto);
+    }
+
+    #[test]
+    fn resolve_matches_built_features() {
+        // the reference build has both h264 and av1 features on
+        if opacusr_codec::H264_AVAILABLE {
+            assert_eq!(CodecChoice::Auto.resolve(), CodecId::H264);
+            assert_eq!(CodecChoice::H264.resolve(), CodecId::H264);
+        } else {
+            assert_eq!(CodecChoice::Auto.resolve(), CodecId::Jpeg);
+        }
+        if opacusr_codec::AV1_AVAILABLE {
+            assert_eq!(CodecChoice::Av1.resolve(), CodecId::Av1);
+        } else {
+            // explicit codec missing from the build falls back like auto
+            assert_eq!(CodecChoice::Av1.resolve(), CodecChoice::Auto.resolve());
+        }
+        assert_eq!(CodecChoice::Jpeg.resolve(), CodecId::Jpeg);
+    }
 }

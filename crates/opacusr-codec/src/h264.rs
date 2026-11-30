@@ -3,14 +3,15 @@
 //!
 //! Screen-content tuned: `ScreenContentRealTime` usage, bitrate mode with a
 //! pixels-per-frame×quality heuristic, forced IDR on the first frame and
-//! every [`H264_KEYFRAME_INTERVAL`] frames. RGBA↔I420 conversion is done
-//! here (BT.601, full range) so the rest of the pipeline stays `Frame`-based.
+//! every [`H264_KEYFRAME_INTERVAL`] frames. RGBA↔I420 conversion (BT.601,
+//! full range) lives in [`crate::yuv`], shared with the AV1 codec.
 
 use opacusr_capture::Frame;
 use opacusr_proto::message::CodecId;
 
 use openh264::formats::YUVSource;
 
+use crate::yuv::{i420_to_rgba, rgba_to_i420};
 use crate::{CodecError, VideoDecoder, VideoEncoder};
 
 /// Emit an IDR frame at least this often (frames). Bounds how much of the
@@ -33,88 +34,6 @@ fn target_bitrate(width: u32, height: u32, fps: u8, quality: u8) -> u32 {
 // ---------------------------------------------------------------------------
 // RGBA ↔ I420 (BT.601, full range)
 // ---------------------------------------------------------------------------
-
-/// Convert RGBA8 (4 bytes/px) into planar I420 (Y full-res; U, V quarter).
-pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let w = width as usize;
-    let h = height as usize;
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let mut y = vec![0u8; w * h];
-    let mut u = vec![128u8; cw * ch];
-    let mut v = vec![128u8; cw * ch];
-
-    for row in 0..h {
-        for col in 0..w {
-            let i = (row * w + col) * 4;
-            let (r, g, b) = (rgba[i] as i32, rgba[i + 1] as i32, rgba[i + 2] as i32);
-            // BT.601 full range, fixed-point, rounded (symmetric with
-            // `i420_to_rgba` below so a lossless round trip is ±1).
-            let yy = ((19_595 * r + 38_470 * g + 7_471 * b + 32_768) >> 16).clamp(0, 255);
-            y[row * w + col] = yy as u8;
-            if row.is_multiple_of(2) && col.is_multiple_of(2) {
-                // Average the 2×2 block before subsampling chroma.
-                let (mut rs, mut gs, mut bs, mut n) = (0i64, 0i64, 0i64, 0i64);
-                for dy in [0, 1] {
-                    for dx in [0, 1] {
-                        let (r2, c2) = (row + dy, col + dx);
-                        if r2 < h && c2 < w {
-                            let j = (r2 * w + c2) * 4;
-                            rs += rgba[j] as i64;
-                            gs += rgba[j + 1] as i64;
-                            bs += rgba[j + 2] as i64;
-                            n += 1;
-                        }
-                    }
-                }
-                let (r, g, b) = ((rs / n) as i32, (gs / n) as i32, (bs / n) as i32);
-                let uu = ((-11_059 * r - 21_709 * g + 32_768 * b + (128 << 16) + 32_768) >> 16)
-                    .clamp(0, 255);
-                let vv = ((32_768 * r - 27_440 * g - 5_329 * b + (128 << 16) + 32_768) >> 16)
-                    .clamp(0, 255);
-                let ci = (row / 2) * cw + col / 2;
-                u[ci] = uu as u8;
-                v[ci] = vv as u8;
-            }
-        }
-    }
-    (y, u, v)
-}
-
-/// Convert planar I420 (with strides) into RGBA8. `u`/`v` are sampled at
-/// (x/2, y/2) — the standard 4:2:0 layout openh264 produces.
-pub fn i420_to_rgba(
-    y: &[u8],
-    u: &[u8],
-    v: &[u8],
-    y_stride: usize,
-    uv_stride: usize,
-    width: u32,
-    height: u32,
-) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    let mut rgba = vec![0u8; w * h * 4];
-    for row in 0..h {
-        for col in 0..w {
-            let yp = row * y_stride + col;
-            let cp = (row / 2) * uv_stride + col / 2;
-            let (yy, uu, vv) = (y[yp] as i32, u[cp] as i32, v[cp] as i32);
-            // BT.601 full-range reconstruction (symmetric with the forward
-            // conversion above — openh264 stores YUV as given).
-            let d = uu - 128;
-            let e = vv - 128;
-            let r = ((65_536 * yy + 91_881 * e + 32_768) >> 16).clamp(0, 255);
-            let g = ((65_536 * yy - 22_554 * d - 46_802 * e + 32_768) >> 16).clamp(0, 255);
-            let b = ((65_536 * yy + 116_130 * d + 32_768) >> 16).clamp(0, 255);
-            let i = (row * w + col) * 4;
-            rgba[i] = r as u8;
-            rgba[i + 1] = g as u8;
-            rgba[i + 2] = b as u8;
-            rgba[i + 3] = 255;
-        }
-    }
-    rgba
-}
 
 // ---------------------------------------------------------------------------
 // YUVSource adapter
@@ -213,7 +132,7 @@ impl H264Encoder {
 }
 
 impl VideoEncoder for H264Encoder {
-    fn encode(&mut self, frame: &Frame, quality: u8) -> Result<Vec<u8>, CodecError> {
+    fn encode(&mut self, frame: &Frame, quality: u8) -> Result<Option<Vec<u8>>, CodecError> {
         if self.enc.is_none() || self.last_quality != quality {
             // fps is unknowable here; the encoder mainly uses it for rate
             // control smoothing. 30 is the pipeline's nominal ceiling.
@@ -243,7 +162,7 @@ impl VideoEncoder for H264Encoder {
         if out.is_empty() {
             return Err(CodecError::Encode("openh264 produced no bytes".into()));
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     fn codec(&self) -> CodecId {
@@ -354,13 +273,13 @@ mod tests {
         let mut dec = H264Decoder::new();
 
         // First frame is a forced IDR; decode must succeed immediately.
-        let bytes = enc.encode(&f, 90).expect("encode idr");
+        let bytes = enc.encode(&f, 90).expect("encode idr").expect("packet");
         let back = dec.decode(&bytes, 320, 200).expect("decode idr");
         assert_eq!((back.width, back.height), (320, 200));
 
         // Inter frames after that.
         for _ in 0..3 {
-            let bytes = enc.encode(&f, 90).expect("encode p");
+            let bytes = enc.encode(&f, 90).expect("encode p").expect("packet");
             let back = dec.decode(&bytes, 320, 200).expect("decode p");
             assert_eq!(back.rgba.len(), f.rgba.len());
         }
@@ -375,9 +294,9 @@ mod tests {
         let f = test_frame(160, 120);
         let mut enc = H264Encoder::new();
         let mut dec = H264Decoder::new();
-        let b1 = enc.encode(&f, 40).unwrap();
+        let b1 = enc.encode(&f, 40).unwrap().unwrap();
         let _ = dec.decode(&b1, 160, 120).unwrap();
-        let b2 = enc.encode(&f, 95).unwrap(); // triggers rebuild → new IDR
+        let b2 = enc.encode(&f, 95).unwrap().unwrap(); // triggers rebuild → new IDR
         let back = dec.decode(&b2, 160, 120).unwrap();
         assert_eq!(back.rgba.len(), f.rgba.len());
     }
