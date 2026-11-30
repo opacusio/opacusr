@@ -3,6 +3,13 @@
 ; Vendored from the Microsoft IddSample INF and adapted; see
 ; driver/iddcx/README.md for the build / test-signing / install workflow.
 ;
+; The model sections are statically NTAMD64-decorated (no $ARCH$
+; stampinf markers): the package is x64-only and the CI ships the
+; SOURCE inf (not the msbuild-stamped one), so every marker must be
+; resolved in this file. UmdfLibraryVersion is pinned to 2.15 - the
+; IddCx0102 sample floor, accepted by every UMDF runtime since Win10
+; 1703; a newer pin would reject older targets.
+;
 
 [Version]
 PnpLockDown=1
@@ -17,9 +24,9 @@ CatalogFile=opacusrvdd.cat
 DriverVer=
 
 [Manufacturer]
-%ManufacturerName%=Standard,NT$ARCH$.10.0...22000
+%ManufacturerName%=Standard,NTAMD64.10.0...22000
 
-[Standard.NT$ARCH$.10.0...22000]
+[Standard.NTAMD64.10.0...22000]
 %DeviceName%=OpacusVdd_Install, Root\opacusrvdd
 %DeviceName%=OpacusVdd_Install, opacusrvdd
 
@@ -57,7 +64,7 @@ UmdfServiceOrder=opacusrvdd
 UmdfKernelModeClientPolicy = AllowKernelModeClients
 
 [opacusrvdd_Install]
-UmdfLibraryVersion=$UMDFVERSION$
+UmdfLibraryVersion=2.15
 ServiceBinary=%12%\UMDF\opacusrvdd.dll
 UmdfExtensions = IddCx0102
 
