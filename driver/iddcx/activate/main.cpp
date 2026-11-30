@@ -137,7 +137,7 @@ static int RunPersistentDevice()
         return 1;
     }
 
-    if (!SetupDiCallClassInstaller(set, nullptr, &dev, DIF_REGISTERDEVICE))
+    if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &dev))
     {
         printf("DIF_REGISTERDEVICE failed with %lu\n", GetLastError());
         SetupDiDestroyDeviceInfoList(set);
