@@ -50,8 +50,11 @@ enum Cmd {
         /// control (overrides config; view-only sessions never lock).
         #[arg(long)]
         lock_input: bool,
-        /// Privacy mode: blank the physical displays while a session is
-        /// active (overrides config `privacy_mode`; capture keeps running).
+        /// Privacy mode: while a session is active the viewer gets a
+        /// dedicated virtual display (Xvfb on Linux; config
+        /// `privacy_display`), falling back to blanking the physical
+        /// displays (overrides config `privacy_mode`; capture keeps
+        /// running).
         #[arg(long)]
         privacy: bool,
         /// Record every accepted session to an MP4 video file
@@ -310,7 +313,7 @@ async fn run(
     }
     if cfg.privacy_mode {
         eprintln!(
-            "Privacy mode: displays will be blanked while a session is active (capture keeps running)."
+            "Privacy mode: a dedicated virtual display is preferred while a session is active (Xvfb on Linux, config `privacy_display`); the physical displays are blanked when none is available."
         );
     }
     if cfg.record {
@@ -592,8 +595,9 @@ fn config_info() -> anyhow::Result<()> {
         cfg.lan_port
     );
     println!(
-        "privacy:     {}",
-        if cfg.privacy_mode { "on" } else { "off" }
+        "privacy:     {} (display: {})",
+        if cfg.privacy_mode { "on" } else { "off" },
+        cfg.privacy_display
     );
     println!(
         "proxy:       {}",

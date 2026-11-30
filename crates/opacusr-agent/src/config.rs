@@ -15,6 +15,60 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Default virtual-display geometry (`privacy_display = "xvfb"` without
+/// an explicit `WxH`).
+pub const PRIVACY_DISPLAY_DEFAULT_SIZE: (u32, u32) = (1920, 1080);
+
+/// The `auto` value of `privacy_display` (kept as a const so the Default
+/// impl and the config printer share one source).
+pub const PRIVACY_DISPLAY_AUTO: &str = "auto";
+
+/// Resolved `privacy_display` config value (privacy mode v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyDisplayPref {
+    /// Never spawn a virtual display — privacy mode always blanks the
+    /// physical displays (v1).
+    Off,
+    /// Prefer a dedicated virtual display when the platform can provide
+    /// one (Linux/X11: Xvfb with the default geometry); fall back to v1
+    /// display blanking. The default.
+    Auto,
+    /// Prefer a dedicated virtual display with an explicit geometry
+    /// (`xvfb:1280x800`).
+    Xvfb(u32, u32),
+}
+
+impl PrivacyDisplayPref {
+    /// Parse the config string. Fail-open: unknown values and malformed
+    /// geometries resolve to [`PrivacyDisplayPref::Auto`], mirroring the
+    /// other free-form config keys (`capture`, `tunnel`).
+    pub fn parse(s: &str) -> Self {
+        let s = s.trim().to_ascii_lowercase();
+        if s == "off" || s == "blank" {
+            return Self::Off;
+        }
+        if s.is_empty() || s == PRIVACY_DISPLAY_AUTO {
+            return Self::Auto;
+        }
+        if s == "xvfb" {
+            return Self::Xvfb(
+                PRIVACY_DISPLAY_DEFAULT_SIZE.0,
+                PRIVACY_DISPLAY_DEFAULT_SIZE.1,
+            );
+        }
+        if let Some(rest) = s.strip_prefix("xvfb:") {
+            if let Some((w, h)) = rest.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+                    if (1..=16384).contains(&w) && (1..=16384).contains(&h) {
+                        return Self::Xvfb(w, h);
+                    }
+                }
+            }
+        }
+        Self::Auto
+    }
+}
+
 /// Permission level granted to a viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Permission {
@@ -177,7 +231,25 @@ pub struct AgentConfig {
     /// force off` / macOS `pmset displaysleepnow`). Capture keeps
     /// running — viewers still see the desktop; a bystander sees a dark
     /// monitor. Best-effort per platform; fail-open with a notice.
+    ///
+    /// With privacy mode v2 (below) the blanking is only the fallback:
+    /// when a virtual display takes the session, the physical screens
+    /// stay live and blanking is skipped.
     pub privacy_mode: bool,
+    /// Privacy mode v2 backend (used when `privacy_mode` is on):
+    /// * `auto` — prefer a dedicated virtual display (Linux/X11: Xvfb,
+    ///   `xvfb` binary required) so the viewer sees and controls a
+    ///   separate desktop while the physical screens keep showing the
+    ///   user's own; fall back to v1 display blanking when Xvfb is
+    ///   unavailable;
+    /// * `xvfb` or `xvfb:WxH` — the same, with an explicit geometry
+    ///   (`xvfb:1280x800`); default `1920x1080`;
+    /// * `off` — never spawn a virtual display, always blank (v1).
+    ///
+    /// Other platforms (macOS, Windows without an installed IddCx
+    /// virtual-display driver) always take the v1 blanking path — see
+    /// docs/platforms.md.
+    pub privacy_display: String,
     /// Advertise the signaling endpoint over mDNS (`_opacusr._tcp.local.`)
     /// so viewers on this network can discover the host without typing a
     /// server URL (Phase 3, docs/serverless.md). Best-effort; turn off
@@ -321,6 +393,7 @@ impl Default for AgentConfig {
             signal_listen_port: 8080,
             lock_input: false,
             privacy_mode: false,
+            privacy_display: PRIVACY_DISPLAY_AUTO.to_string(),
             mdns_advertise: true,
             beacon_advertise: true,
             totp_secret: None,
@@ -774,6 +847,39 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: AgentConfig = toml::from_str(&text).unwrap();
         assert!(back.privacy_mode);
+    }
+
+    #[test]
+    fn privacy_display_defaults_to_auto_and_round_trips() {
+        assert_eq!(AgentConfig::default().privacy_display, "auto");
+        let cfg = AgentConfig {
+            privacy_display: "xvfb:1280x800".into(),
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: AgentConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.privacy_display, "xvfb:1280x800");
+        // Old configs without the key load with the default.
+        let back: AgentConfig = toml::from_str("name = \"h\"\n").unwrap();
+        assert_eq!(back.privacy_display, "auto");
+    }
+
+    #[test]
+    fn privacy_display_parse_covers_all_documented_values() {
+        use PrivacyDisplayPref as P;
+        assert_eq!(P::parse("auto"), P::Auto);
+        assert_eq!(P::parse(""), P::Auto);
+        assert_eq!(P::parse("  AUTO "), P::Auto);
+        assert_eq!(P::parse("off"), P::Off);
+        assert_eq!(P::parse("blank"), P::Off);
+        assert_eq!(P::parse("xvfb"), P::Xvfb(1920, 1080));
+        assert_eq!(P::parse("XVFB:1280x800"), P::Xvfb(1280, 800));
+        assert_eq!(P::parse("xvfb: 1280 x 800"), P::Xvfb(1280, 800));
+        // Fail-open: garbage geometry and unknown words resolve to auto.
+        assert_eq!(P::parse("xvfb:zero"), P::Auto);
+        assert_eq!(P::parse("xvfb:0x0"), P::Auto);
+        assert_eq!(P::parse("xvfb:99999x10"), P::Auto);
+        assert_eq!(P::parse("vnc"), P::Auto);
     }
 
     #[test]

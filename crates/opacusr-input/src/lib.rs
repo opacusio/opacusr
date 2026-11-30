@@ -167,6 +167,32 @@ impl InputInjector for RecordingInjector {
 
 /// Best-effort desktop backend for the current platform.
 pub fn platform_injector() -> Box<dyn InputInjector> {
+    platform_injector_for(None)
+}
+
+/// [`platform_injector`] with an explicit Linux X11 display: privacy
+/// mode v2 routes remote input into the session's virtual display
+/// (Xvfb) instead of the host's physical one. `None` = platform default
+/// (identical to [`platform_injector`]). On non-Linux platforms the
+/// display hint is ignored.
+pub fn platform_injector_for(display: Option<&str>) -> Box<dyn InputInjector> {
+    #[cfg(target_os = "linux")]
+    if let Some(disp) = display {
+        // An explicit display is always an X server (the virtual one the
+        // session runs on): skip the Wayland/uinput probe entirely.
+        match desktop::DesktopInjector::new_on(Some(disp)) {
+            Ok(i) => {
+                tracing::info!(target: "opacusr", "remote input via enigo/XTEST on {}", disp);
+                return Box::new(i);
+            }
+            Err(e) => {
+                tracing::warn!(target: "opacusr", "input backend for {} unavailable: {}; falling back to null injector", disp, e);
+                return Box::new(NullInjector);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = display;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         // Native Wayland session: uinput first (enigo needs an X server).

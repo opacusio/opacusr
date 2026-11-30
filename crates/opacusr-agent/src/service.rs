@@ -828,7 +828,78 @@ impl AgentService {
         let demo = self.demo;
         let capture_backend = self.cfg.capture.clone();
         let spawn_events = self.events.clone();
+        #[cfg(target_os = "linux")]
+        let privacy_pref = crate::config::PrivacyDisplayPref::parse(&self.cfg.privacy_display);
+        #[cfg(not(target_os = "linux"))]
+        let _ = &self.cfg.privacy_display;
         tokio::spawn(async move {
+            // Privacy mode v2 (Linux/X11): prefer a dedicated Xvfb virtual
+            // display — the viewer sees and controls a SEPARATE desktop
+            // while the physical screens keep showing the user's own.
+            // Blanking (v1) becomes the fallback: when the virtual display
+            // takes the session, the physical screens stay live and the
+            // DisplayBlank guard inside session::run is not engaged.
+            #[cfg(target_os = "linux")]
+            let mut virtual_display: Option<
+                opacusr_capture::virtual_display::VirtualDisplay,
+            > = if !demo
+                && host.cfg.privacy_mode
+                && privacy_pref != crate::config::PrivacyDisplayPref::Off
+            {
+                let (w, h) = match privacy_pref {
+                    crate::config::PrivacyDisplayPref::Xvfb(w, h) => (w, h),
+                    _ => crate::config::PRIVACY_DISPLAY_DEFAULT_SIZE,
+                };
+                match opacusr_capture::virtual_display::VirtualDisplay::spawn(w, h) {
+                    Ok(vd) => {
+                        let _ = spawn_events.send(AgentEvent::Notice(format!(
+                            "privacy mode: session runs on virtual display {} ({}x{}, Xvfb) — physical screens stay live",
+                            vd.display(), vd.width(), vd.height()
+                        )));
+                        Some(vd)
+                    }
+                    Err(e) => {
+                        let _ = spawn_events.send(AgentEvent::Notice(format!(
+                            "privacy: virtual display unavailable ({e}); physical displays will be blanked instead"
+                        )));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            // Capture on the virtual display (privacy v2). Any failure here
+            // degrades to the default capture + v1 blanking.
+            #[cfg(target_os = "linux")]
+            let privacy_capture: Option<Box<dyn ScreenCapture>> = match virtual_display.as_ref() {
+                Some(vd) => {
+                    match opacusr_capture::x11::X11Capture::connect_to(Some(vd.display())) {
+                        Ok(c) => Some(Box::new(c)),
+                        Err(e) => {
+                            let _ = spawn_events.send(AgentEvent::Notice(format!(
+                                    "privacy: capture on virtual display {} failed ({e}); falling back to display blanking",
+                                    vd.display()
+                                )));
+                            virtual_display = None;
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let privacy_capture: Option<Box<dyn ScreenCapture>> = None;
+
+            // Effective v1 blank flag: false when the virtual display took
+            // the session (the physical screens stay live); otherwise the
+            // configured privacy_mode as before.
+            #[cfg(target_os = "linux")]
+            let session_privacy_blank = if virtual_display.is_some() {
+                false
+            } else {
+                host.cfg.privacy_mode
+            };
+
             // Capture backend creation. On Android this is where the
             // phone-as-host consent dance happens: if MediaProjection is
             // not live yet, pop the system consent dialog and wait for the
@@ -836,6 +907,8 @@ impl AgentService {
             // кадра» meanwhile); deny → honest close instead of a hang.
             let capture: Box<dyn ScreenCapture> = if demo {
                 Box::new(opacusr_capture::test::TestSource::new(1280, 720))
+            } else if let Some(c) = privacy_capture {
+                c
             } else {
                 match android_capture_or_request(&spawn_events, &capture_backend).await {
                     Ok(c) => c,
@@ -863,13 +936,42 @@ impl AgentService {
                     }
                 }
             };
+            // Remote input goes where the session lives: the virtual
+            // display in privacy v2, the platform default otherwise.
+            #[cfg(target_os = "linux")]
+            let injector: Box<dyn InputInjector> = match virtual_display.as_ref() {
+                Some(vd) => opacusr_input::platform_injector_for(Some(vd.display())),
+                None => opacusr_input::platform_injector(),
+            };
+            #[cfg(not(target_os = "linux"))]
             let injector: Box<dyn InputInjector> = opacusr_input::platform_injector();
             // Cursor overlay source: synthetic in demo mode, platform poller
             // otherwise (backends without support simply never send updates).
+            // Privacy v2 polls the virtual display's pointer.
+            #[cfg(target_os = "linux")]
+            let cursor: Box<dyn opacusr_capture::CursorSource> = if demo {
+                Box::new(opacusr_capture::TestCursor::new((1280, 720)))
+            } else {
+                opacusr_capture::platform_cursor_for(
+                    virtual_display.as_ref().map(|vd| vd.display()),
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
             let cursor: Box<dyn opacusr_capture::CursorSource> = if demo {
                 Box::new(opacusr_capture::TestCursor::new((1280, 720)))
             } else {
                 opacusr_capture::platform_cursor()
+            };
+            // The v1/v2 privacy decision made above overrides the raw
+            // config flag for this session (blank only when no virtual
+            // display is serving it). The virtual display guard must stay
+            // alive for the whole session — it is dropped when this task
+            // ends, right after the session tears down.
+            #[cfg(target_os = "linux")]
+            let host = {
+                let mut h = host;
+                h.cfg.privacy_mode = session_privacy_blank;
+                h
             };
             // Phone-host honesty: input injection is not implemented on
             // Android (NullInjector swallows everything silently) — say so

@@ -26,8 +26,14 @@ pub struct X11Capture {
 impl X11Capture {
     /// Connect to the default display (`$DISPLAY`).
     pub fn connect() -> Result<Self, CaptureError> {
+        Self::connect_to(None)
+    }
+
+    /// Connect to an explicit display (privacy mode: the Xvfb virtual
+    /// display instead of the host's real one). `None` = `$DISPLAY`.
+    pub fn connect_to(display: Option<&str>) -> Result<Self, CaptureError> {
         let (conn, screen) =
-            x11rb::connect(None).map_err(|e| CaptureError::X11(format!("connect: {e}")))?;
+            x11rb::connect(display).map_err(|e| CaptureError::X11(format!("connect: {e}")))?;
         let root = conn.setup().roots[screen].root;
         let mut cap = Self {
             conn,

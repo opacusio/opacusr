@@ -40,6 +40,11 @@ pub mod wayland;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod wayland_layout;
 
+/// Privacy mode v2 (Linux/X11): a dedicated Xvfb virtual display the
+/// remote session runs on while the physical screens stay untouched.
+#[cfg(all(target_os = "linux", feature = "x11"))]
+pub mod virtual_display;
+
 #[cfg(any(
     target_os = "android",
     target_os = "ios",
@@ -63,6 +68,18 @@ pub use cursor::{
     platform_cursor, CursorBitmap, CursorPoller, CursorPosition, CursorSource, TestCursor,
 };
 pub use source::{ScreenCapture, CAPTURE_FPS_DEFAULT};
+
+/// Cursor poller for an explicit X11 display (privacy mode v2: the
+/// cursor overlay of the virtual display). Non-Linux platforms and
+/// `None` behave exactly like [`platform_cursor`].
+pub fn platform_cursor_for(display: Option<&str>) -> Box<dyn CursorSource> {
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    if let Some(display) = display {
+        return Box::new(cursor::CursorPoller::new_on(Some(display)));
+    }
+    let _ = display;
+    Box::new(cursor::CursorPoller::new())
+}
 
 /// True when the process looks like it runs inside a Wayland session:
 /// `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` is set, or `XDG_SESSION_TYPE` is

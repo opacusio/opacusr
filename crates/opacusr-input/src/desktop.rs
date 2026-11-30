@@ -19,8 +19,21 @@ pub struct DesktopInjector {
 
 impl DesktopInjector {
     pub fn new() -> Result<Self, InputError> {
-        let enigo = Enigo::new(&Settings::default())
-            .map_err(|e| InputError::Backend(format!("enigo init: {e}")))?;
+        Self::new_on(None)
+    }
+
+    /// Injector for an explicit Linux X11 display (privacy mode v2: the
+    /// Xvfb virtual display — remote input must land on the session's
+    /// server, never on the host's physical one). `None` = `$DISPLAY`.
+    /// On non-Linux platforms the hint is meaningless; enigo simply
+    /// ignores `x11_display` there.
+    pub fn new_on(display: Option<&str>) -> Result<Self, InputError> {
+        let settings = Settings {
+            x11_display: display.map(str::to_owned),
+            ..Settings::default()
+        };
+        let enigo =
+            Enigo::new(&settings).map_err(|e| InputError::Backend(format!("enigo init: {e}")))?;
         Ok(Self { enigo })
     }
 
@@ -189,5 +202,42 @@ impl InputInjector for DesktopInjector {
         self.enigo
             .text(text)
             .map_err(|e| InputError::Backend(format!("text: {e}")))
+    }
+}
+
+/// Privacy mode v2 proof: injection into an explicit display actually
+/// lands THERE (the host's physical desktop never sees it). Needs a real
+/// `Xvfb` binary; skipped when it is not installed.
+#[cfg(all(test, target_os = "linux"))]
+mod virtual_display_tests {
+    use super::*;
+
+    #[test]
+    fn injection_lands_on_the_explicit_display() {
+        let Ok(vd) = opacusr_capture::virtual_display::VirtualDisplay::spawn(320, 240) else {
+            eprintln!("skipping: Xvfb unavailable");
+            return;
+        };
+        let mut inj = DesktopInjector::new_on(Some(vd.display()))
+            .expect("enigo connects to the virtual display");
+        inj.mouse_move(100, 50)
+            .expect("move on the virtual display");
+
+        // Independent verification through a fresh X11 connection to the
+        // SAME virtual server: its pointer must sit at (100, 50).
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let (conn, screen) = x11rb::connect(Some(vd.display())).expect("x11 verify connection");
+        let root = conn.setup().roots[screen].root;
+        let reply = conn
+            .query_pointer(root)
+            .expect("query pointer")
+            .reply()
+            .expect("query pointer reply");
+        assert_eq!(
+            (reply.root_x, reply.root_y),
+            (100, 50),
+            "remote input landed on the virtual display"
+        );
     }
 }

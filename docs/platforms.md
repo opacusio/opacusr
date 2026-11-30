@@ -62,6 +62,50 @@ Hover moves without a held button are dropped (touch screens have no hover). The
 
 **iOS (viewer core, this release)**: the whole viewer dependency graph compiles for `aarch64-apple-ios` in CI — proto → crypto → transport → codec → capture/input stubs → client → agent → egui app → the new `opacusr-ios` static shell. The WebRTC data-channel stack is **not compiled** for iOS: webrtc 0.14 → webrtc-util 0.12 → nix 0.26 references `libc::sockaddr_ctl`, which exists for macOS but not iOS, so the module is cfg-gated off there (`TransportChoice::Auto` degrades to the TCP relay, `WebRtcOnly` fails closed, an iOS host answers raw offers with an explicit `Reject`). LAN-direct TCP works as-is. The renderer is **wgpu (Metal)**: glutin — the glow backend — has no iOS support, so eframe is per-target (workspace entry `default-features = false`; desktop/Android spell out the glow set). What is still missing for a runnable app: **signing** — CI already builds the app shell (UIKit entry + `libopacusr_ios.a` linked via `native-static-libs`, sanity-checked Mach-O) and packages an unsigned IPA (`opacusr-<version>-ios-unsigned.ipa`, self-sign with a free Personal Team via Xcode / AltStore / Sideloadly — see `ios/README.md`); a TestFlight/App Store build needs a paid Apple Developer account. ReplayKit host capture stays a roadmap item.
 
+## Privacy mode
+
+Privacy mode (`privacy_mode` in `agent.toml`, `--privacy` on the CLI) keeps
+what happens in a remote session off the host's physical screens. Two
+mechanisms, picked per session with fail-open degradation:
+
+- **v2 — virtual display (Linux/X11, default `privacy_display = "auto"`)**:
+  when the session starts, the agent spawns a dedicated `Xvfb` server (the
+  `xvfb` package; `privacy_display = "xvfb:1280x800"` sets the geometry,
+  default `1920x1080`) and the WHOLE session runs there — capture
+  (`x11rb` on the virtual root), remote input (enigo/XTEST on the virtual
+  server) and the cursor overlay (XFixes on the virtual server) all bind
+  to the virtual server explicitly (no `DISPLAY` environment juggling, so
+  concurrent sessions stay independent). Clipboard sync keeps working
+  against the host's real desktop clipboard. The viewer sees and controls
+  a separate desktop; the physical
+  screens keep showing the user's own desktop and keep taking local input —
+  nothing sensitive ever appears on them, and the host can keep working
+  while a session is active. A window manager is started best-effort
+  (`openbox`, `metacity`, `mutter`, …), falling back to a bare `xterm`;
+  without either, the desktop is an empty root window (still streamable
+  and controllable). This works from X11 AND Wayland sessions alike (the
+  virtual server is independent of the session type), and the Xvfb guard
+  is killed with the session — a crashed agent leaves a stale socket file
+  at worst, which the next spawn reclaims (the picker only treats servers
+  that actually answer as taken). Physical display blanking (v1) is
+  skipped while the virtual display serves the session.
+- **v1 — display blanking (everywhere else, and the Linux fallback)**:
+  when no virtual display is available (no `Xvfb` binary, `privacy_display
+  = "off"`, macOS, Windows without an installed virtual-display driver),
+  the physical displays are put to sleep while the session runs — a
+  bystander sees a dark monitor while the viewer keeps working (Windows
+  `SC_MONITORPOWER`, X11 `xset dpms force off`, macOS `pmset
+  displaysleepnow`; capture keeps running; wake on session end; user
+  activity also wakes it — combine with `lock_input`). Fail-open: when
+  the platform cannot blank (Wayland, headless) the session continues
+  unblanked with a notice. Both mechanisms are fail-open and crash-safe.
+- **Windows**: installing any IddCx virtual-display driver (driver signing
+  / test-signing is its own workstream — see docs/roadmap.md) puts an extra
+  monitor into the normal screen list; the viewer can switch to it
+  mid-session and v1 blanking composes with it (dark physical monitors,
+  session on the virtual monitor). Automatic prefer-the-virtual-monitor
+  logic rides on that driver workstream.
+
 ## Headless / CI usage
 
 Both sides can run without any real display or input device:

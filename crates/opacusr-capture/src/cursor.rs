@@ -124,6 +124,27 @@ impl CursorPoller {
         Self { inner }
     }
 
+    /// Poller for an explicit X11 display (privacy mode: the Xvfb
+    /// virtual display). Only meaningful on Linux/X11 — every other
+    /// platform ignores the hint and behaves like [`Self::new`].
+    /// An explicit display always speaks X11 (it is the virtual server
+    /// the session runs on), so the Wayland-session gates do not apply.
+    pub fn new_on(display: Option<&str>) -> Self {
+        #[cfg(all(target_os = "linux", feature = "x11"))]
+        if let Some(display) = display {
+            let inner = x11rb::rust_connection::RustConnection::connect(Some(display))
+                .ok()
+                .map(|(conn, _screen)| Inner::X11(Box::new(X11Cursor { conn, ready: false })));
+            if inner.is_none() {
+                let disp = display;
+                tracing::debug!(target: "opacusr", "cursor polling unavailable on {}", disp);
+            }
+            return Self { inner };
+        }
+        let _ = display;
+        Self::new()
+    }
+
     fn connect() -> Option<Inner> {
         #[cfg(windows)]
         {
