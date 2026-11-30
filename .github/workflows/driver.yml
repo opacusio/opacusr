@@ -67,11 +67,23 @@ jobs:
       - name: Build, sign, package (one step — the EWDK env does not survive steps)
         shell: cmd
         run: |
-          rem Launch the EWDK build environment (layout drifted between
-          rem releases — try the known launchers in order).
-          if exist "%EWDK_DRIVE%:\BuildLab\SetupBuildEnv.cmd" call "%EWDK_DRIVE%:\BuildLab\SetupBuildEnv.cmd"
-          if exist "%EWDK_DRIVE%:\SetupBuildEnv.cmd" call "%EWDK_DRIVE%:\SetupBuildEnv.cmd"
+          rem Launch the EWDK build environment. SetupBuildEnv.cmd must be
+          rem called IN THIS SHELL: LaunchBuildEnv.cmd is interactive-only —
+          rem it runs the setup inside a child cmd (banner prints, then the
+          rem environment is discarded), so msbuild never reaches PATH
+          rem (CI failure 46441861024 proved it). Layout drifted between
+          rem releases: probe the known shallow paths first, then search
+          rem the whole drive as a catch-all; the interactive launcher
+          rem stays the visible last resort.
+          if exist "%EWDK_DRIVE%:\BuildLab\SetupBuildEnv.cmd" (call "%EWDK_DRIVE%:\BuildLab\SetupBuildEnv.cmd" && goto :ewdk_ready)
+          if exist "%EWDK_DRIVE%:\EWDK\BuildLab\SetupBuildEnv.cmd" (call "%EWDK_DRIVE%:\EWDK\BuildLab\SetupBuildEnv.cmd" && goto :ewdk_ready)
+          if exist "%EWDK_DRIVE%:\SetupBuildEnv.cmd" (call "%EWDK_DRIVE%:\SetupBuildEnv.cmd" && goto :ewdk_ready)
+          if exist "%EWDK_DRIVE%:\EWDK\SetupBuildEnv.cmd" (call "%EWDK_DRIVE%:\EWDK\SetupBuildEnv.cmd" && goto :ewdk_ready)
+          for /f "delims=" %%f in ('dir /s /b "%EWDK_DRIVE%:\SetupBuildEnv.cmd" 2^>nul') do (
+            call "%%f" && goto :ewdk_ready
+          )
           if exist "%EWDK_DRIVE%:\LaunchBuildEnv.cmd" call "%EWDK_DRIVE%:\LaunchBuildEnv.cmd"
+          :ewdk_ready
           where msbuild || (echo msbuild not on PATH after the launcher && exit /b 1)
 
           rem Build the UMDF driver + the activator (x64). inf2cat is
