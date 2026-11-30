@@ -102,7 +102,7 @@ Serialized with bincode over the framed channels. Grouped by purpose:
 
 | Message | Fields | Notes |
 | --- | --- | --- |
-| `VideoFrame` | `seq:u64`, `width`, `height`, `keyframe:bool`, `codec: CodecId`, `data` | Media channel; `CodecId::Jpeg`, `CodecId::H264` (v0.2+) or `CodecId::Av1` (v10; opt-in `codec = "av1"` — the variant was appended, so older discriminants are stable, and the strict proto-version handshake keeps pre-v10 peers from ever receiving it) |
+| `VideoFrame` | `seq:u64`, `width`, `height`, `keyframe:bool`, `codec: CodecId`, `data`, `region: Option<FrameRect>` (v11) | Media channel; `CodecId::Jpeg`, `CodecId::H264` (v0.2+) or `CodecId::Av1` (v10; opt-in `codec = "av1"` — the variant was appended, so older discriminants are stable, and the strict proto-version handshake keeps pre-v10 peers from ever receiving it). `region == None` is the full-frame contract (JPEG/AV1 always); `Some(rect)` means `data` carries ONLY that rectangle of the picture (H.264 incremental encode, v11) and the viewer composites it over the previous frame — `width`/`height` still describe the whole stream |
 
 ### Audio (v0.3+)
 
@@ -186,3 +186,4 @@ Screen capture APIs drop the pointer, so the host polls it separately (Win32 `Ge
 - `proto_version` (u32) in `Hello` must match exactly for now; incompatible bumps will be accompanied by a negotiated fallback in a future release.
 - The framed format (`[channel][len][payload]`) is stable; new `Message` variants must be appended to the enum to keep bincode discriminants compatible within a minor version.
 - proto v9 (0.11.0): the payload codec moved from bincode 1.x to bincode 2.x `config::standard()` (varint integers). The framing, the handshake shape and all `Message`/`SignalMessage` types are unchanged; only the byte encoding of payloads differs. The single source of the configuration is `opacusr_proto::framing::bincode_config()`. The mDNS TXT `proto` record (LAN discovery) carries the same number, so mismatched peers are filtered out before anyone dials.
+- proto v11 (0.19.0 WIP): `VideoFrame` gained a trailing `region: Option<FrameRect>` — the dirty-region patch of the H.264 incremental/region encode. When set, `data` carries only that rectangle (`width`/`height` stay the stream size) and the viewer composites it over the previous picture; identical ticks send nothing at all. The struct layout change is why the version bumps — pre-v11 peers would misparse every frame; the strict handshake keeps mixed pairs apart (bincode discriminants of existing `Message` variants are untouched).

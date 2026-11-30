@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use opacusr_capture::{resize_nearest, CursorSource, ScreenCapture};
-use opacusr_codec::make_pair;
+use opacusr_capture::{resize_nearest, CursorSource, Frame, ScreenCapture};
+use opacusr_codec::{make_encoder, make_pair, VideoEncoder};
 use opacusr_input::clipboard::{
     hash_clip, ChunkAssembler, ChunkKind, ChunkPayload, ClipContent, ClipboardHandle,
     CLIPBOARD_CHUNK_SIZE,
@@ -32,6 +32,51 @@ use opacusr_transport::TransportError;
 
 use crate::adaptive::AdaptiveQuality;
 use crate::recording::SessionRecorder;
+
+/// At least one full-frame encode per this interval, even when every tick
+/// in between carried a tiny dirty patch: bounds how long a viewer's
+/// composited picture can drift from the host's truth (a lost patch on a
+/// lossy path, encoder state drift) before it is re-baselined.
+const FULL_FRAME_BEAT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What to do with one captured frame under the incremental encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncrementalPlan {
+    /// Pixel-identical to the previous frame: skip the tick entirely (no
+    /// encoder call, no wire traffic, no seq advance).
+    Skip,
+    /// Only this rectangle changed: stream a region patch (proto v11).
+    Region(message::FrameRect),
+    /// Encode the whole picture (first frame, big change, beat, recording).
+    Full,
+}
+
+/// Pure decision logic of the incremental encode (unit-tested): `prev` is
+/// the last frame the stream actually carried, `regions_allowed` folds the
+/// config cap and the recording guard, `beat_due` forces a full frame.
+fn incremental_plan(
+    prev: Option<&Frame>,
+    frame: &Frame,
+    region_max_frac: f32,
+    regions_allowed: bool,
+    beat_due: bool,
+) -> IncrementalPlan {
+    let Some(prev) = prev else {
+        return IncrementalPlan::Full;
+    };
+    match opacusr_codec::diff::dirty_rect(prev, frame) {
+        None => IncrementalPlan::Skip,
+        Some(rect) => {
+            let area = frame.width as f32 * frame.height as f32;
+            let frac = rect.w as f32 * rect.h as f32 / area.max(1.0);
+            if regions_allowed && !beat_due && frac <= region_max_frac {
+                IncrementalPlan::Region(rect)
+            } else {
+                IncrementalPlan::Full
+            }
+        }
+    }
+}
 
 /// Tunables for one host session.
 #[derive(Debug, Clone)]
@@ -52,6 +97,13 @@ pub struct SessionConfig {
     pub clipboard_sync: bool,
     /// Adapt fps/quality/scale to `LinkStats` reports.
     pub adaptive_quality: bool,
+    /// H.264 incremental/region encode (proto v11): skip identical ticks,
+    /// stream small dirty patches, full frames otherwise. See
+    /// `AgentConfig.incremental_encode` for the full contract.
+    pub incremental_encode: bool,
+    /// Max share of the picture (%) a dirty region may cover before a
+    /// full-frame encode; 0 disables regions.
+    pub region_max_percent: u16,
     /// Audio streaming offered to viewers.
     pub audio: bool,
     /// Audio capture device filter (empty = default / Windows loopback).
@@ -420,6 +472,22 @@ async fn run_session(
     let mut viewer_screen = (cur_w, cur_h);
 
     let (mut encoder, _decoder) = make_pair(codec);
+
+    // H.264 incremental/region encode (proto v11): diff consecutive scaled
+    // frames, skip identical ticks entirely, stream small dirty patches
+    // through a second encoder context, full frames otherwise (first
+    // frame, big changes, the 10 s beat). H.264-only: JPEG is
+    // self-contained by design, AV1 pipelines its own window; recording
+    // forces full frames (the MP4 muxer needs a uniform stream).
+    let incremental = cfg.incremental_encode && codec == CodecId::H264;
+    let region_max_frac = cfg.region_max_percent as f32 / 100.0;
+    let mut prev_frame: Option<Frame> = None;
+    let mut region_encoder: Option<Box<dyn VideoEncoder>> = None;
+    let mut last_full = std::time::Instant::now();
+    // Frames actually sent in the current stats window — guards the
+    // adaptive controller's starvation heuristic against content-driven
+    // low recv_fps (an idle screen receives nothing on a perfect link).
+    let mut sent_since_stats: u32 = 0;
     let mut ft = FtEngine::new();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let mut terms: HashMap<u32, crate::pty::TermSession> = HashMap::new();
@@ -562,45 +630,133 @@ async fn run_session(
                             resize_nearest(&frame, frame.width * scale as u32 / 100, frame.height * scale as u32 / 100)
                         } else { frame };
                         let t_encode = std::time::Instant::now();
-                        match encoder.encode(&frame, quality) {
-                            Ok(Some(data)) => {
-                                encode_ms = ewma_ms(encode_ms, t_encode.elapsed().as_millis() as f32);
-                                seq += 1;
-                                let still_on = recorder
-                                    .as_mut()
-                                    .map(|rec| {
-                                        rec.write(std::time::Instant::now(), &data, frame.width, frame.height)
-                                    })
-                                    .unwrap_or(true);
-                                if !still_on {
-                                    if let Some(mut rec) = recorder.take() {
-                                        let why = rec
-                                            .last_error()
-                                            .unwrap_or("unknown error")
-                                            .to_string();
-                                        let _ = rec.finish();
+                        let plan = if incremental {
+                            incremental_plan(
+                                prev_frame.as_ref(),
+                                &frame,
+                                region_max_frac,
+                                recorder.is_none() && cfg.region_max_percent > 0,
+                                last_full.elapsed() >= FULL_FRAME_BEAT,
+                            )
+                        } else {
+                            IncrementalPlan::Full
+                        };
+                        match plan {
+                            IncrementalPlan::Skip => {
+                                // Pixel-identical screen: no encoder call,
+                                // no wire traffic, no seq advance — the
+                                // viewer keeps the last picture, the host
+                                // CPU drops to the capture+diff cost.
+                            }
+                            IncrementalPlan::Region(rect) => {
+                                let patch = frame.crop(rect.x, rect.y, rect.w, rect.h);
+                                let region_enc =
+                                    region_encoder.get_or_insert_with(|| make_encoder(codec));
+                                match region_enc.encode(&patch, quality) {
+                                    Ok(Some(data)) => {
+                                        encode_ms = ewma_ms(
+                                            encode_ms,
+                                            t_encode.elapsed().as_millis() as f32,
+                                        );
+                                        seq += 1;
+                                        sent_since_stats += 1;
+                                        session
+                                            .send_msg(&Message::VideoFrame(message::VideoFrame {
+                                                seq,
+                                                width: frame.width,
+                                                height: frame.height,
+                                                keyframe: false,
+                                                codec,
+                                                data,
+                                                region: Some(rect),
+                                            }))
+                                            .await?;
+                                        prev_frame = Some(frame);
+                                    }
+                                    Ok(None) => {
+                                        // H.264 never pipelines, but keep the
+                                        // EWMA honest if that ever changes.
+                                        encode_ms = ewma_ms(
+                                            encode_ms,
+                                            t_encode.elapsed().as_millis() as f32,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        // The patch path failed (a rebuild
+                                        // hiccup): drop the reference frame —
+                                        // the next tick re-baselines with a
+                                        // full frame.
                                         let _ = events.send(HostEvent::Notice(format!(
-                                            "recording stopped: {why}"
+                                            "region encode: {e}"
                                         )));
+                                        prev_frame = None;
                                     }
                                 }
-                                let msg = Message::VideoFrame(message::VideoFrame {
-                                    seq,
-                                    width: frame.width,
-                                    height: frame.height,
-                                    keyframe: encoder.codec() == CodecId::Jpeg,
-                                    codec,
-                                    data,
-                                });
-                                session.send_msg(&msg).await?;
                             }
-                            Ok(None) => {
-                                // pipelined encoder warm-up (AV1): the
-                                // window is filling, skip this capture tick
-                                // without touching the wire or the recorder
-                                encode_ms = ewma_ms(encode_ms, t_encode.elapsed().as_millis() as f32);
+                            IncrementalPlan::Full => {
+                                match encoder.encode(&frame, quality) {
+                                    Ok(Some(data)) => {
+                                        encode_ms = ewma_ms(
+                                            encode_ms,
+                                            t_encode.elapsed().as_millis() as f32,
+                                        );
+                                        seq += 1;
+                                        sent_since_stats += 1;
+                                        last_full = std::time::Instant::now();
+                                        let still_on = recorder
+                                            .as_mut()
+                                            .map(|rec| {
+                                                rec.write(
+                                                    std::time::Instant::now(),
+                                                    &data,
+                                                    frame.width,
+                                                    frame.height,
+                                                )
+                                            })
+                                            .unwrap_or(true);
+                                        if !still_on {
+                                            if let Some(mut rec) = recorder.take() {
+                                                let why = rec
+                                                    .last_error()
+                                                    .unwrap_or("unknown error")
+                                                    .to_string();
+                                                let _ = rec.finish();
+                                                let _ = events.send(HostEvent::Notice(format!(
+                                                    "recording stopped: {why}"
+                                                )));
+                                            }
+                                        }
+                                        let msg = Message::VideoFrame(message::VideoFrame {
+                                            seq,
+                                            width: frame.width,
+                                            height: frame.height,
+                                            keyframe: encoder.codec() == CodecId::Jpeg,
+                                            codec,
+                                            data,
+                                            region: None,
+                                        });
+                                        session.send_msg(&msg).await?;
+                                        if incremental {
+                                            prev_frame = Some(frame);
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        // pipelined encoder warm-up (AV1): the
+                                        // window is filling, skip this capture tick
+                                        // without touching the wire or the recorder
+                                        encode_ms = ewma_ms(
+                                            encode_ms,
+                                            t_encode.elapsed().as_millis() as f32,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let _ = events
+                                            .send(HostEvent::Notice(format!("encode: {e}")));
+                                        // Re-baseline from a clean full frame.
+                                        prev_frame = None;
+                                    }
+                                }
                             }
-                            Err(e) => { let _ = events.send(HostEvent::Notice(format!("encode: {e}"))); }
                         }
                     }
                     Err(e) => { let _ = events.send(HostEvent::Notice(format!("capture: {e}"))); }
@@ -617,6 +773,9 @@ async fn run_session(
                         target_fps: fps,
                     }))
                     .await?;
+                // The starvation guard compares against the frames sent in
+                // THIS window; a fresh window starts empty.
+                sent_since_stats = 0;
             }
             _ = clip_ticker.tick() => {
                 if last_inbound.elapsed() > std::time::Duration::from_secs(60) {
@@ -836,7 +995,22 @@ async fn run_session(
                             .await?;
                     }
                     Message::LinkStats(s) => {
-                        if let Some(p) = adaptive.on_link_stats(s.rtt_ms, s.recv_fps, s.jitter_ms) {
+                        // Content-driven recv_fps guard: when the host itself
+                        // streamed only a few frames in this stats window (a
+                        // static screen under the incremental encode), a low
+                        // recv_fps says nothing about the link — neutralize
+                        // the starvation heuristic instead of downgrading on
+                        // an idle desktop.
+                        let sent_fps = sent_since_stats / 5;
+                        let recv_fps = if s.recv_fps > 0
+                            && s.recv_fps < crate::adaptive::STARVED_FPS
+                            && sent_fps < u32::from(crate::adaptive::STARVED_FPS)
+                        {
+                            0
+                        } else {
+                            s.recv_fps
+                        };
+                        if let Some(p) = adaptive.on_link_stats(s.rtt_ms, recv_fps, s.jitter_ms) {
                             let old_fps = fps;
                             fps = p.fps.max(1);
                             quality = p.jpeg_quality;
@@ -1287,5 +1461,107 @@ mod codec_choice_tests {
             assert_eq!(CodecChoice::Av1.resolve(), CodecChoice::Auto.resolve());
         }
         assert_eq!(CodecChoice::Jpeg.resolve(), CodecId::Jpeg);
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    /// Solid frame with one colored rectangle painted over it.
+    fn frame_with_rect(
+        w: u32,
+        h: u32,
+        rect: Option<(u32, u32, u32, u32)>,
+        color: [u8; 4],
+    ) -> Frame {
+        let mut rgba = vec![16u8; (w * h * 4) as usize];
+        if let Some((rx, ry, rw, rh)) = rect {
+            for y in ry..(ry + rh).min(h) {
+                for x in rx..(rx + rw).min(w) {
+                    let off = ((y * w + x) * 4) as usize;
+                    rgba[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        Frame::new(w, h, rgba)
+    }
+
+    #[test]
+    fn first_frame_is_always_full() {
+        let f = frame_with_rect(320, 200, None, [0, 0, 0, 0]);
+        assert_eq!(
+            incremental_plan(None, &f, 0.25, true, false),
+            IncrementalPlan::Full
+        );
+    }
+
+    #[test]
+    fn identical_frame_skips_the_tick() {
+        let f = frame_with_rect(320, 200, None, [0, 0, 0, 0]);
+        assert_eq!(
+            incremental_plan(Some(&f), &f, 0.25, true, false),
+            IncrementalPlan::Skip
+        );
+    }
+
+    #[test]
+    fn small_dirty_area_uses_a_region() {
+        let base = frame_with_rect(1280, 720, None, [0, 0, 0, 0]);
+        // One 32×32 block of 921600 px ≈ 0.14 % — well under any cap.
+        let next = frame_with_rect(1280, 720, Some((600, 400, 8, 8)), [255, 0, 0, 255]);
+        match incremental_plan(Some(&base), &next, 0.25, true, false) {
+            IncrementalPlan::Region(rect) => {
+                assert_eq!((rect.x, rect.y, rect.w, rect.h), (576, 384, 32, 32));
+            }
+            other => panic!("expected a region patch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn big_dirty_area_falls_back_to_full() {
+        let base = frame_with_rect(320, 200, None, [0, 0, 0, 0]);
+        // Two thirds of the picture — over the 25 % cap.
+        let next = frame_with_rect(320, 200, Some((0, 0, 320, 140)), [255, 0, 0, 255]);
+        assert_eq!(
+            incremental_plan(Some(&base), &next, 0.25, true, false),
+            IncrementalPlan::Full
+        );
+    }
+
+    #[test]
+    fn beat_due_forces_full_even_for_tiny_changes() {
+        let base = frame_with_rect(1280, 720, None, [0, 0, 0, 0]);
+        let next = frame_with_rect(1280, 720, Some((0, 0, 8, 8)), [255, 0, 0, 255]);
+        assert_eq!(
+            incremental_plan(Some(&base), &next, 0.25, true, true),
+            IncrementalPlan::Full
+        );
+    }
+
+    #[test]
+    fn regions_disabled_routes_everything_to_full() {
+        let base = frame_with_rect(1280, 720, None, [0, 0, 0, 0]);
+        let next = frame_with_rect(1280, 720, Some((0, 0, 8, 8)), [255, 0, 0, 255]);
+        // recording active / region_max_percent = 0: still skips identical
+        // ticks, but never streams patches.
+        assert_eq!(
+            incremental_plan(Some(&base), &next, 0.25, false, false),
+            IncrementalPlan::Full
+        );
+        assert_eq!(
+            incremental_plan(Some(&base), &base.clone(), 0.25, false, false),
+            IncrementalPlan::Skip
+        );
+    }
+
+    #[test]
+    fn zero_cap_disables_regions() {
+        let base = frame_with_rect(1280, 720, None, [0, 0, 0, 0]);
+        let next = frame_with_rect(1280, 720, Some((0, 0, 8, 8)), [255, 0, 0, 255]);
+        assert_eq!(
+            incremental_plan(Some(&base), &next, 0.0, true, false),
+            IncrementalPlan::Full
+        );
     }
 }

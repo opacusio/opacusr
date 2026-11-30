@@ -302,6 +302,50 @@ mod tests {
     }
 
     #[test]
+    fn decoder_survives_region_sized_frames() {
+        // proto v11 incremental encode: the viewer's REGION decoder context
+        // sees packets of the patch size, alternating with nothing else —
+        // and its sizes CHANGE whenever the dirty bbox moves/grows. One
+        // openh264 decoder must follow every new SPS (fresh size → fresh
+        // IDR inside the encoder) without reinitializing manually.
+        let mut enc = H264Encoder::new();
+        let mut dec = H264Decoder::new();
+
+        let patch_a = test_frame(96, 64);
+        let ba = enc.encode(&patch_a, 80).unwrap().unwrap();
+        let pa = dec.decode(&ba, 96, 64).unwrap();
+        assert_eq!((pa.width, pa.height), (96, 64));
+
+        // the bbox moved and grew: a different size through the SAME context
+        let patch_b = test_frame(160, 96);
+        let bb = enc.encode(&patch_b, 80).unwrap().unwrap();
+        let pb = dec.decode(&bb, 160, 96).unwrap();
+        assert_eq!((pb.width, pb.height), (160, 96));
+
+        // back to the first size (the region shrank again)
+        let patch_c = test_frame(96, 64);
+        let bc = enc.encode(&patch_c, 80).unwrap().unwrap();
+        let pc = dec.decode(&bc, 96, 64).unwrap();
+        assert_eq!((pc.width, pc.height), (96, 64));
+        assert_eq!(pc.rgba.len(), patch_c.rgba.len());
+    }
+
+    #[test]
+    fn region_encoder_context_survives_size_alternation() {
+        // The AGENT side: one region encoder fed crops of changing sizes
+        // (openh264 reinitializes internally on the resize), while the
+        // decoder context tracks it 1:1 — the round trip must hold.
+        let mut enc = H264Encoder::new();
+        let mut dec = H264Decoder::new();
+        for (w, h) in [(128usize, 96usize), (64, 64), (160, 32), (128, 96)] {
+            let patch = test_frame(w as u32, h as u32);
+            let bytes = enc.encode(&patch, 70).unwrap().unwrap();
+            let back = dec.decode(&bytes, w as u32, h as u32).unwrap();
+            assert_eq!((back.width, back.height), (w as u32, h as u32));
+        }
+    }
+
+    #[test]
     fn bitrate_scale_is_sane() {
         // 1080p30 q70 → roughly 10 Mbit/s, clamped range respected.
         assert!(target_bitrate(1920, 1080, 30, 70) > 5_000_000);

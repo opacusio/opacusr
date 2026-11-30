@@ -801,6 +801,8 @@ impl AgentService {
             view_only,
             clipboard_sync: self.cfg.clipboard_sync,
             adaptive_quality: self.cfg.adaptive_quality,
+            incremental_encode: self.cfg.incremental_encode,
+            region_max_percent: self.cfg.region_max_percent,
             audio: self.cfg.audio,
             audio_device: self.cfg.audio_device.clone(),
             lock_input: self.cfg.lock_input,

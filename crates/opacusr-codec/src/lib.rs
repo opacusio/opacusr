@@ -10,6 +10,7 @@ use opacusr_capture::Frame;
 use opacusr_proto::message::CodecId;
 use thiserror::Error;
 
+pub mod diff;
 pub mod yuv;
 
 #[cfg(feature = "av1")]
@@ -53,31 +54,52 @@ pub trait VideoDecoder: Send {
     fn codec(&self) -> CodecId;
 }
 
-/// Build an encoder/decoder pair for the negotiated codec.
-pub fn make_pair(codec: CodecId) -> (Box<dyn VideoEncoder>, Box<dyn VideoDecoder>) {
+/// Build only the encoder for the negotiated codec. The incremental
+/// encode keeps a SECOND encoder context next to the stream's main one
+/// (region patches are their own H.264 video, whose reference chain must
+/// never mix with the full-frame chain).
+pub fn make_encoder(codec: CodecId) -> Box<dyn VideoEncoder> {
     match codec {
-        CodecId::Jpeg => (Box::new(JpegEncoder), Box::new(JpegDecoder)),
+        CodecId::Jpeg => Box::new(JpegEncoder),
         #[cfg(feature = "h264")]
-        CodecId::H264 => (
-            Box::new(h264::H264Encoder::new()),
-            Box::new(h264::H264Decoder::new()),
-        ),
+        CodecId::H264 => Box::new(h264::H264Encoder::new()),
         #[cfg(not(feature = "h264"))]
         CodecId::H264 => {
             tracing::warn!(target: "opacusr", "H.264 requested but built without the `h264` feature; falling back to JPEG");
-            (Box::new(JpegEncoder), Box::new(JpegDecoder))
+            Box::new(JpegEncoder)
         }
         #[cfg(feature = "av1")]
-        CodecId::Av1 => (
-            Box::new(av1::Av1Encoder::new()),
-            Box::new(av1::Av1Decoder::new()),
-        ),
+        CodecId::Av1 => Box::new(av1::Av1Encoder::new()),
         #[cfg(not(feature = "av1"))]
         CodecId::Av1 => {
             tracing::warn!(target: "opacusr", "AV1 requested but built without the `av1` feature; falling back to JPEG");
-            (Box::new(JpegEncoder), Box::new(JpegDecoder))
+            Box::new(JpegEncoder)
         }
     }
+}
+
+/// Build only the decoder for the negotiated codec. The viewer keeps a
+/// SECOND decoder context for region patches (proto v11): full frames and
+/// patches alternate resolutions on the wire, and one shared context
+/// would reinitialize on every switch, breaking the full-frame reference
+/// chain.
+pub fn make_decoder(codec: CodecId) -> Box<dyn VideoDecoder> {
+    match codec {
+        CodecId::Jpeg => Box::new(JpegDecoder),
+        #[cfg(feature = "h264")]
+        CodecId::H264 => Box::new(h264::H264Decoder::new()),
+        #[cfg(not(feature = "h264"))]
+        CodecId::H264 => Box::new(JpegDecoder),
+        #[cfg(feature = "av1")]
+        CodecId::Av1 => Box::new(av1::Av1Decoder::new()),
+        #[cfg(not(feature = "av1"))]
+        CodecId::Av1 => Box::new(JpegDecoder),
+    }
+}
+
+/// Build an encoder/decoder pair for the negotiated codec.
+pub fn make_pair(codec: CodecId) -> (Box<dyn VideoEncoder>, Box<dyn VideoDecoder>) {
+    (make_encoder(codec), make_decoder(codec))
 }
 
 // ---------------------------------------------------------------------------

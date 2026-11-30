@@ -135,3 +135,41 @@ Fully static screen (30 identical frames):
 - Numbers were produced by a throwaway benchmark on the dev sandbox CPU;
   the shipped code carries round-trip, warm-up, rebuild and garbage-input
   tests instead of the benchmark itself.
+
+## H.264 incremental/region encode (M1 item 5, proto v11)
+
+The H.264 default now skips work the screen does not need: the host diffs
+consecutive captured frames on a 32×32 block grid (pure row-slice
+comparison, no noise threshold — capture pipelines are deterministic and
+the hardware cursor rides separate `CursorShape`/`CursorPos` messages) and
+picks per tick:
+
+1. **identical** — no encoder call, no wire frame, no seq advance;
+2. **small change** (bounding box ≤ `region_max_percent`, default 25 % of
+   the picture) — only that box is encoded, through a *second* H.264
+   context, into a `VideoFrame` with `region: Some(FrameRect)` (proto v11);
+   the viewer composites it over its picture through a *second decoder*
+   context (full frames and patches alternate resolutions on the wire, and
+   one shared context would reinitialize on every switch);
+3. **everything else** (first frame, big change, the 10 s re-baseline
+   beat, MP4 recording, a patch-encode error) — a full frame, exactly as
+   before.
+
+Measured on the dev sandbox (release build, 1280×720, openh264
+ScreenContentRealTime at quality 70, no-asm):
+
+| scenario | CPU per tick | wire bytes per tick |
+| --- | --- | --- |
+| idle screen, full-frame encode (old behavior) | 24.7 ms | 77 B |
+| idle screen, incremental (diff only) | **0.2 ms** | 0 B |
+| one 32×32 region moving, full-frame encode | 24.7 ms | 77 B |
+| same, incremental (diff + patch) | **1.0 ms** | 117 B |
+| fully animated screen | 16.0 ms | 2479 B |
+
+The win is CPU, not bytes — a screen-content-tuned full encoder already
+compresses static P-frames to almost nothing; what it cannot avoid is
+running the whole 1280×720 pipeline for them. The incremental path costs
+~0.2 ms of diff on an idle desktop (~100× less work per tick) and ~1 ms
+while a small region keeps changing (~25×); the animated case falls back
+to full frames by the coverage cap. `incremental_encode = false` restores
+the old behavior wholesale.

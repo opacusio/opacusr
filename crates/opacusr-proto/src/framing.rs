@@ -153,6 +153,7 @@ mod tests {
             keyframe: true,
             codec: CodecId::Jpeg,
             data: vec![0xAB; 50_000],
+            region: None,
         })
     }
 
@@ -232,11 +233,49 @@ mod tests {
             keyframe: false,
             codec: CodecId::Av1,
             data: vec![1, 2, 3],
+            region: None,
         });
         let back = decode_message(&encode_message(&vf).unwrap()).unwrap();
         assert!(
             matches!(back, Message::VideoFrame(f) if f.codec == CodecId::Av1 && f.data == vec![1, 2, 3])
         );
+    }
+
+    #[test]
+    fn video_frame_region_round_trips() {
+        // proto v11: the trailing `region` field rides the wire in both
+        // shapes — `None` (full frame) and `Some(rect)` (dirty patch).
+        let full = Message::VideoFrame(VideoFrame {
+            seq: 1,
+            width: 1280,
+            height: 720,
+            keyframe: false,
+            codec: CodecId::H264,
+            data: vec![9; 700],
+            region: None,
+        });
+        let back = decode_message(&encode_message(&full).unwrap()).unwrap();
+        assert!(matches!(back, Message::VideoFrame(f) if f.region.is_none() && f.width == 1280));
+
+        let patch = Message::VideoFrame(VideoFrame {
+            seq: 2,
+            width: 1280,
+            height: 720,
+            keyframe: false,
+            codec: CodecId::H264,
+            data: vec![7; 90],
+            region: Some(FrameRect {
+                x: 320,
+                y: 128,
+                w: 96,
+                h: 64,
+            }),
+        });
+        let back = decode_message(&encode_message(&patch).unwrap()).unwrap();
+        assert!(
+            matches!(back, Message::VideoFrame(ref f) if f.region == Some(FrameRect { x: 320, y: 128, w: 96, h: 64 }))
+        );
+        assert!(matches!(back, Message::VideoFrame(ref f) if f.width == 1280 && f.height == 720));
     }
 
     #[test]

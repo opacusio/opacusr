@@ -107,6 +107,23 @@ pub struct AgentConfig {
     pub clipboard_sync: bool,
     /// Adapt fps/quality/scale to the measured link quality.
     pub adaptive_quality: bool,
+    /// H.264 incremental/region encode (proto v11, default on): the host
+    /// diffs consecutive captured frames, sends nothing at all while the
+    /// screen is pixel-identical (no encoder call, no wire traffic), and
+    /// streams small dirty-region patches through a dedicated second H.264
+    /// encoder context when only part of the picture changed. Cuts host CPU
+    /// on static screens proportionally to the quiet area. Off = the old
+    /// behavior: one full-frame encode every capture tick. Applies to H.264
+    /// streams only (JPEG is self-contained by design, AV1 pipelines its
+    /// window); recording forces full frames (the MP4 muxer needs a uniform
+    /// stream). Region coverage cap: `region_max_percent`.
+    pub incremental_encode: bool,
+    /// Largest share of the picture (percent of its area) a dirty region
+    /// may cover before the host falls back to a full-frame encode. 0
+    /// disables regions entirely (the skip-identical-ticks part of
+    /// `incremental_encode` stays active). Full frames also go out at least
+    /// every 10 s regardless of this cap.
+    pub region_max_percent: u16,
     /// Permission for unattended connections not matched by `acl_rules`:
     /// `full` | `view-only` | `deny`.
     pub default_permission: String,
@@ -288,6 +305,8 @@ impl Default for AgentConfig {
             codec: "auto".into(),
             clipboard_sync: true,
             adaptive_quality: true,
+            incremental_encode: true,
+            region_max_percent: 25,
             default_permission: "full".into(),
             acl_rules: Vec::new(),
             audio: true,

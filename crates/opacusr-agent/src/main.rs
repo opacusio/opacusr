@@ -618,6 +618,10 @@ fn config_info() -> anyhow::Result<()> {
         if cfg.adaptive_quality { "on" } else { "off" }
     );
     println!(
+        "incremental: {}",
+        if cfg.incremental_encode { "on" } else { "off" }
+    );
+    println!(
         "acl:         default {}, {} rule(s)",
         cfg.default_permission,
         cfg.acl_rules.len()

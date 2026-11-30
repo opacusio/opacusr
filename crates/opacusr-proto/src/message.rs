@@ -261,7 +261,22 @@ pub struct AudioFrame {
     pub data: Vec<u8>,
 }
 
+/// A sub-rectangle of the stream picture (pixels, `y` grows downward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
 /// Host → viewer: one compressed video frame.
+///
+/// `region == None` is the full-frame contract (JPEG and AV1 always, H.264
+/// whenever the whole picture is sent). When a region is set (proto v11,
+/// H.264 incremental encode), `data` carries ONLY that rectangle and the
+/// viewer composites it over the previous picture; `width`/`height` still
+/// describe the whole stream and stay authoritative for `self.screen`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoFrame {
     pub seq: u64,
@@ -270,6 +285,8 @@ pub struct VideoFrame {
     pub keyframe: bool,
     pub codec: CodecId,
     pub data: Vec<u8>,
+    /// Dirty-region patch (H.264 incremental encode); `None` = full frame.
+    pub region: Option<FrameRect>,
 }
 
 /// Viewer → host: move cursor to absolute remote-screen pixel.

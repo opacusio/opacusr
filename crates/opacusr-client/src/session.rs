@@ -12,7 +12,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use opacusr_capture::Frame;
-use opacusr_codec::{make_pair, VideoDecoder};
+use opacusr_codec::{make_decoder, make_pair, CodecError, VideoDecoder};
 use opacusr_input::clipboard::{
     hash_clip, ChunkAssembler, ChunkKind, ChunkPayload, ClipContent, ClipboardHandle,
     CLIPBOARD_CHUNK_SIZE, CLIPBOARD_IMAGE_MAX_PNG_BYTES,
@@ -450,6 +450,18 @@ pub struct SessionClient {
     /// feeds `ClientEvent::SessionRoute`.
     pub host_id: Option<opacusr_proto::PeerId>,
     decoder: Box<dyn VideoDecoder>,
+    /// Codec negotiated for this stream — region patches (proto v11) decode
+    /// through a second context of the same codec, created lazily.
+    codec: CodecId,
+    /// Region-patch decoder context: kept SEPARATE from the full-frame
+    /// decoder because full frames and patches alternate resolutions on the
+    /// wire — one shared context would reinitialize on every switch and
+    /// break the full-frame reference chain.
+    region_decoder: Option<Box<dyn VideoDecoder>>,
+    /// The composited picture: full frames replace it, region patches are
+    /// blitted into it. Every event still carries the full picture, so the
+    /// renderer stays a plain full-frame surface (mobile shells untouched).
+    composite: Option<Frame>,
     settings: SessionSettings,
     events: mpsc::UnboundedSender<ClientEvent>,
     ft: FtEngine,
@@ -781,6 +793,9 @@ impl SessionClient {
             session,
             host_id: handshake.host_hello.host_id,
             decoder,
+            codec,
+            region_decoder: None,
+            composite: None,
             settings,
             events,
             ft: FtEngine::new(),
@@ -1224,6 +1239,34 @@ impl SessionClient {
         Ok(())
     }
 
+    /// Decode a region patch (proto v11) and composite it over the current
+    /// picture. Returns `Ok(None)` when the patch cannot be applied — no
+    /// full frame has arrived yet, or the picture geometry moved on; the
+    /// next full frame re-baselines the composite, so dropping is safe.
+    fn decode_region(
+        &mut self,
+        data: &[u8],
+        rect: message::FrameRect,
+        stream: (u32, u32),
+    ) -> Result<Option<Frame>, CodecError> {
+        let codec = self.codec;
+        let decoder = self
+            .region_decoder
+            .get_or_insert_with(|| make_decoder(codec));
+        let patch = decoder.decode(data, rect.w, rect.h)?;
+        let Some(picture) = self.composite.as_mut() else {
+            return Ok(None);
+        };
+        if (picture.width, picture.height) != stream
+            || picture.width < rect.x + rect.w
+            || picture.height < rect.y + rect.h
+        {
+            return Ok(None);
+        }
+        composite_patch(picture, rect, &patch);
+        Ok(self.composite.clone())
+    }
+
     /// Returns `Some(closed)` when the session must end.
     async fn handle_message(&mut self, msg: Message) -> Option<ClientEvent> {
         match msg {
@@ -1262,12 +1305,33 @@ impl SessionClient {
                 }
                 self.last_frame_arrival = Some(now);
                 let wire_bytes = frame.data.len() as u32;
-                match self.decoder.decode(&frame.data, frame.width, frame.height) {
-                    Ok(f) => {
+                // proto v11: `region: None` = full frame (replaces the
+                // composited picture); `Some(rect)` = a dirty patch decoded
+                // through its own context and blitted over the picture.
+                let decoded = match frame.region {
+                    None => self
+                        .decoder
+                        .decode(&frame.data, frame.width, frame.height)
+                        .map(|f| {
+                            self.composite = Some(f.clone());
+                            Some(f)
+                        }),
+                    Some(rect) => {
+                        self.decode_region(&frame.data, rect, (frame.width, frame.height))
+                    }
+                };
+                match decoded {
+                    Ok(Some(f)) => {
                         let _ = self.events.send(ClientEvent::Frame {
                             frame: f,
                             wire_bytes,
                         });
+                    }
+                    Ok(None) => {
+                        // A patch the picture cannot accept yet (no full
+                        // frame / geometry moved on): dropping is safe — the
+                        // next full frame re-baselines the composite.
+                        tracing::debug!(target: "opacusr", "region patch dropped (stale picture)");
                     }
                     Err(e) => {
                         let _ = self
@@ -1643,6 +1707,20 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Blit a `rect.w × rect.h` RGBA patch into `picture` at the rect
+/// position (the caller guarantees the geometry fits — the patch path
+/// guards it before calling).
+fn composite_patch(picture: &mut Frame, rect: message::FrameRect, patch: &Frame) {
+    let bpp = 4usize;
+    let stride = picture.width as usize * bpp;
+    let row = rect.w as usize * bpp;
+    for r in 0..rect.h as usize {
+        let dst = (rect.y as usize + r) * stride + rect.x as usize * bpp;
+        let src = r * row;
+        picture.rgba[dst..dst + row].copy_from_slice(&patch.rgba[src..src + row]);
+    }
+}
+
 /// Frames that went missing between two `VideoFrame` sequence numbers.
 /// The host's seq is strictly monotonic and the session channels are
 /// reliable-ordered, so a healthy pair always yields 0; a positive gap
@@ -1664,6 +1742,43 @@ mod tests {
         assert_eq!(video_seq_gap(9, 10), 0);
         assert_eq!(video_seq_gap(9, 13), 3); // 10, 11, 12 vanished
         assert_eq!(video_seq_gap(0, 7), 6);
+    }
+
+    fn solid(w: u32, h: u32, c: [u8; 4]) -> Frame {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&c);
+        }
+        Frame::new(w, h, rgba)
+    }
+
+    #[test]
+    fn composite_patch_blits_the_rectangle() {
+        let mut picture = solid(100, 80, [1, 2, 3, 255]);
+        let patch = solid(8, 4, [200, 0, 0, 255]);
+        composite_patch(
+            &mut picture,
+            message::FrameRect {
+                x: 40,
+                y: 20,
+                w: 8,
+                h: 4,
+            },
+            &patch,
+        );
+        let px = |x: u32, y: u32| {
+            let off = ((y * 100 + x) * 4) as usize;
+            [
+                picture.rgba[off],
+                picture.rgba[off + 1],
+                picture.rgba[off + 2],
+            ]
+        };
+        assert_eq!(px(40, 20), [200, 0, 0]); // inside the patch
+        assert_eq!(px(47, 23), [200, 0, 0]); // last patch pixel
+        assert_eq!(px(48, 20), [1, 2, 3]); // right of the patch — untouched
+        assert_eq!(px(40, 24), [1, 2, 3]); // below the patch — untouched
+        assert_eq!(px(39, 20), [1, 2, 3]); // left of the patch — untouched
     }
 
     #[test]

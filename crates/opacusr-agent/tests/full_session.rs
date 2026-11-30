@@ -9,8 +9,9 @@ use tokio::sync::mpsc;
 
 use opacusr_agent::session::{HostCommand, HostEvent, SessionConfig, SessionHost};
 use opacusr_agent::tunnel::TunnelPolicy;
+use opacusr_capture::source::ScreenCapture;
 use opacusr_capture::test::TestSource;
-use opacusr_capture::TestCursor;
+use opacusr_capture::{CaptureError, Frame, TestCursor};
 use opacusr_client::session::{ClientEvent, Command, SessionClient, SessionSettings};
 use opacusr_input::{InputError, InputInjector, RecordingInjector};
 use opacusr_proto::message::{MouseButtonId, OpKey};
@@ -105,6 +106,8 @@ async fn full_session_over_tcp() {
             view_only: false,
             clipboard_sync: true,
             adaptive_quality: true,
+            incremental_encode: true,
+            region_max_percent: 25,
             audio: false,
             audio_device: String::new(),
             lock_input: false,
@@ -437,6 +440,8 @@ async fn totp_second_factor_is_enforced() {
                 view_only: false,
                 clipboard_sync: true,
                 adaptive_quality: false,
+                incremental_encode: true,
+                region_max_percent: 25,
                 audio: false,
                 audio_device: String::new(),
                 lock_input: false,
@@ -538,6 +543,8 @@ async fn clipboard_image_garbage_is_dropped_gracefully() {
             view_only: false,
             clipboard_sync: true,
             adaptive_quality: false,
+            incremental_encode: true,
+            region_max_percent: 25,
             audio: false,
             audio_device: String::new(),
             lock_input: false,
@@ -640,6 +647,8 @@ async fn session_recording_writes_mp4() {
             view_only: false,
             clipboard_sync: true,
             adaptive_quality: false,
+            incremental_encode: true,
+            region_max_percent: 25,
             audio: false,
             audio_device: String::new(),
             lock_input: false,
@@ -791,6 +800,8 @@ async fn tcp_tunnel_echo_roundtrip() {
             view_only: false,
             clipboard_sync: true,
             adaptive_quality: false,
+            incremental_encode: true,
+            region_max_percent: 25,
             audio: false,
             audio_device: String::new(),
             lock_input: false,
@@ -944,6 +955,8 @@ async fn tunnel_refused_in_view_only() {
             view_only: true,
             clipboard_sync: true,
             adaptive_quality: false,
+            incremental_encode: true,
+            region_max_percent: 25,
             audio: false,
             audio_device: String::new(),
             lock_input: false,
@@ -1057,6 +1070,8 @@ async fn adaptive_tier_and_chunked_clipboard_over_tcp() {
             view_only: false,
             clipboard_sync: true,
             adaptive_quality: true,
+            incremental_encode: true,
+            region_max_percent: 25,
             audio: false,
             audio_device: String::new(),
             lock_input: false,
@@ -1274,4 +1289,241 @@ async fn adaptive_tier_and_chunked_clipboard_over_tcp() {
         .await;
     session.close().await;
     host_task.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// H.264 incremental/region encode (proto v11)
+// ---------------------------------------------------------------------------
+
+const REGION_SRC_W: u32 = 320;
+const REGION_SRC_H: u32 = 200;
+const REGION_BLOCK: u32 = 32;
+
+/// A capture source whose frames are byte-identical except for one 32×32
+/// block — the exact input the incremental/region path is built for: every
+/// tick after the first must ride the dirty-patch route (or the full
+/// fallback when two blocks' bounding box exceeds the coverage cap).
+struct RegionSource {
+    frame: u64,
+}
+
+impl RegionSource {
+    /// Block position for frame `n`; frame 0 paints nothing (its full
+    /// frame is the clean gradient the patches composite onto).
+    fn block_pos(n: u64) -> Option<(u32, u32)> {
+        let n = n.checked_sub(1)?;
+        Some((
+            32 + (n as u32 * 32) % (REGION_SRC_W - 64 - REGION_BLOCK),
+            32 + (n as u32 * 24) % (REGION_SRC_H - 64 - REGION_BLOCK),
+        ))
+    }
+
+    fn base_gradient() -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((REGION_SRC_W * REGION_SRC_H * 4) as usize);
+        for y in 0..REGION_SRC_H {
+            for x in 0..REGION_SRC_W {
+                rgba.extend_from_slice(&[
+                    (x * 255 / REGION_SRC_W) as u8,
+                    (y * 255 / REGION_SRC_H) as u8,
+                    77,
+                    255,
+                ]);
+            }
+        }
+        rgba
+    }
+}
+
+impl ScreenCapture for RegionSource {
+    fn capture(&mut self) -> Result<Frame, CaptureError> {
+        let n = self.frame;
+        self.frame += 1;
+        let mut rgba = Self::base_gradient();
+        if let Some((bx, by)) = Self::block_pos(n) {
+            // Blue is 30 here vs 77 in the gradient — a guaranteed,
+            // comfortably-above-H264-noise difference at every position.
+            let color = [
+                80u8.saturating_sub((n % 40) as u8),
+                (n % 200) as u8,
+                30,
+                255,
+            ];
+            for y in by..by + REGION_BLOCK {
+                for x in bx..bx + REGION_BLOCK {
+                    let off = ((y * REGION_SRC_W + x) * 4) as usize;
+                    rgba[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        Ok(Frame::new(REGION_SRC_W, REGION_SRC_H, rgba))
+    }
+
+    fn size(&mut self) -> Result<(u32, u32), CaptureError> {
+        Ok((REGION_SRC_W, REGION_SRC_H))
+    }
+
+    fn backend(&self) -> &'static str {
+        "region-test-source"
+    }
+}
+
+fn avg_diff(a: &[u8], b: &[u8]) -> usize {
+    let sum: usize = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| x.abs_diff(*y) as usize)
+        .sum();
+    sum / a.len().max(1)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_region_stream_composites_patches() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let (host_events_tx, _host_events_rx) = mpsc::unbounded_channel();
+    let (_host_cmd_tx, host_cmd_rx) = mpsc::unbounded_channel();
+    let host = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let cfg = SessionConfig {
+            password: Some(PASSWORD.into()),
+            display_name: "region-host".into(),
+            fps: 60,
+            jpeg_quality: 80,
+            scale_percent: 100,
+            download_dir: std::env::temp_dir(),
+            auto_accept_files: true,
+            codec: opacusr_agent::session::CodecChoice::Auto,
+            view_only: false,
+            clipboard_sync: false,
+            adaptive_quality: false,
+            incremental_encode: true,
+            region_max_percent: 25,
+            audio: false,
+            audio_device: String::new(),
+            lock_input: false,
+            privacy_mode: false,
+            totp_secret: None,
+            record: false,
+            record_dir: std::env::temp_dir(),
+            tunnel: TunnelPolicy::Loopback,
+            auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
+            host_id: None,
+        };
+        let session = SecureSession::new(Box::new(TcpTransport::from_stream(sock)), None);
+        SessionHost {
+            cfg,
+            events: host_events_tx,
+            commands: host_cmd_rx,
+        }
+        .run(
+            session,
+            Box::new(RegionSource { frame: 0 }),
+            Box::new(RecordingInjector::new()),
+            Box::new(TestCursor::new((REGION_SRC_W, REGION_SRC_H))),
+        )
+        .await;
+    });
+
+    let settings = SessionSettings {
+        password: PASSWORD.into(),
+        display_name: "region-viewer".into(),
+        download_dir: std::env::temp_dir(),
+        auto_accept_files: true,
+        ..Default::default()
+    };
+    let (client, mut events) = SessionClient::connect_direct(&addr, settings)
+        .await
+        .unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let _runner = tokio::spawn(client.run(cmd_rx));
+
+    // Collect 6 composites (~100 ms at 60 fps). Every Frame event carries
+    // the full composited picture; a stale/undecodable patch would show up
+    // as a Notice, a transport hiccup as FramesLost.
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut notices: Vec<String> = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while frames.len() < 6 && std::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(10), events.recv()).await {
+            Ok(Some(ClientEvent::Connected { screen, .. })) => {
+                assert_eq!(screen, (REGION_SRC_W, REGION_SRC_H));
+            }
+            Ok(Some(ClientEvent::Frame { frame, .. })) => frames.push(frame),
+            Ok(Some(ClientEvent::FramesLost(n))) => panic!("frames lost: {n}"),
+            Ok(Some(ClientEvent::Notice(t))) => notices.push(t),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("session ended early"),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        frames.len() >= 6,
+        "expected 6 composites, got {} ({notices:?})",
+        frames.len()
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|t| !t.contains("decode") && !t.contains("encode")),
+        "codec errors surfaced: {notices:?}"
+    );
+
+    // Composite #0 = the clean gradient (frame 0 paints no block), as the
+    // H.264 encoder rendered it.
+    let gradient = RegionSource::base_gradient();
+    let first = &frames[0];
+    assert_eq!((first.width, first.height), (REGION_SRC_W, REGION_SRC_H));
+    let whole = avg_diff(&first.rgba, &gradient);
+    assert!(whole < 60, "full frame drifted from the gradient: {whole}");
+
+    // Composite #k (k ≥ 1) carries frame k's block: everything OUTSIDE the
+    // block stays the gradient, everything INSIDE is the painted color.
+    for (k, composite) in frames.iter().enumerate().skip(1) {
+        let (bx, by) = RegionSource::block_pos(k as u64).unwrap();
+        let mut outside = Vec::new();
+        let mut reference = Vec::new();
+        for y in 0..REGION_SRC_H {
+            for x in 0..REGION_SRC_W {
+                let inside_block =
+                    x >= bx && x < bx + REGION_BLOCK && y >= by && y < by + REGION_BLOCK;
+                // One block of slack: the full-fallback ticks carry a
+                // bigger lossy rectangle, patches stay within their rect.
+                let off = ((y * REGION_SRC_W + x) * 4) as usize;
+                if !inside_block {
+                    outside.push(composite.rgba[off]);
+                    reference.push(gradient[off]);
+                }
+            }
+        }
+        let outside_diff = avg_diff(&outside, &reference);
+        assert!(
+            outside_diff < 60,
+            "composite {k}: picture outside the dirty block drifted: {outside_diff}"
+        );
+        let mut inside = Vec::new();
+        let mut block_color = Vec::new();
+        let n = k as u64;
+        let block_rgba = [
+            80u8.saturating_sub((n % 40) as u8),
+            (n % 200) as u8,
+            30,
+            255,
+        ];
+        for y in by..by + REGION_BLOCK {
+            for x in bx..bx + REGION_BLOCK {
+                let off = ((y * REGION_SRC_W + x) * 4) as usize;
+                inside.extend_from_slice(&composite.rgba[off..off + 4]);
+                block_color.extend_from_slice(&block_rgba);
+            }
+        }
+        let inside_diff = avg_diff(&inside, &block_color);
+        assert!(
+            inside_diff < 60,
+            "composite {k}: patch content did not land in the block: {inside_diff}"
+        );
+    }
+
+    let _ = cmd_tx.send(Command::Disconnect);
+    host.abort();
 }

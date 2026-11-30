@@ -27,8 +27,11 @@ pub const TIER_RTT_MS: [u32; 3] = [60, 120, 250];
 pub const TIER_JITTER_MS: [u16; 2] = [120, 250];
 
 /// Below this received-FPS a *good-RTT* link is still considered
-/// throughput-starved and pushed down a tier.
-const STARVED_FPS: u16 = 5;
+/// throughput-starved and pushed down a tier. The session loop guards this
+/// signal with its own sent-frame counter: when the HOST streamed only a
+/// few frames in the stats window (a static screen), a low recv_fps says
+/// nothing about the link and must not trigger the downgrade.
+pub const STARVED_FPS: u16 = 5;
 
 /// Consecutive good reports required before stepping up a tier.
 const UPGRADE_CONFIRMATIONS: u8 = 3;

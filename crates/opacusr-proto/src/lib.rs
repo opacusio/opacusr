@@ -58,7 +58,14 @@ pub use signal::*;
 /// fps the host is currently streaming at, for the session stats panel)
 /// and `AdaptiveQuality` (viewer → host: hand streaming quality back to
 /// the adaptive controller after a manual preset, or disable it).
-pub const PROTO_VERSION: u32 = 10;
+///
+/// v11 (0.19.0 WIP, M1 H.264 incremental/region encode): `VideoFrame`
+/// gains a trailing `region: Option<FrameRect>` — when set, `data` carries
+/// only that rectangle of the picture and the viewer composites it over
+/// the previous frame (`width`/`height` still describe the whole stream).
+/// The layout change is why the version bumps: pre-v11 peers would misparse
+/// every frame; the strict handshake keeps mixed pairs apart.
+pub const PROTO_VERSION: u32 = 11;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";

@@ -137,6 +137,37 @@ impl Frame {
             rgba: vec![0; (width as usize) * (height as usize) * 4],
         }
     }
+
+    /// Cut a `w × h` patch at (`x`, `y`) into a new tightly-packed `Frame`.
+    /// Coordinates are clamped to the picture; a fully out-of-bounds or
+    /// empty request yields a zero-sized frame (the dirty-rect code never
+    /// produces one — it is a guard, not a supported path).
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Self {
+        let x = x.min(self.width);
+        let y = y.min(self.height);
+        let w = w.min(self.width - x);
+        let h = h.min(self.height - y);
+        if w == 0 || h == 0 {
+            return Self {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            };
+        }
+        let bpp = 4usize;
+        let stride = self.width as usize * bpp;
+        let row = w as usize * bpp;
+        let mut rgba = Vec::with_capacity(row * h as usize);
+        for r in 0..h as usize {
+            let start = (y as usize + r) * stride + x as usize * bpp;
+            rgba.extend_from_slice(&self.rgba[start..start + row]);
+        }
+        Self {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
 }
 
 /// Convert tightly-packed BGRA (X11 `ZPixmap` 32bpp, Windows `GetDIBits`)
