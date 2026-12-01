@@ -34,7 +34,8 @@ const CARD_W: f32 = 400.0;
 /// buttons + version live in a right-aligned actions row above the
 /// cards. Android keeps its app bar and needs no actions row.
 pub fn home_ui(ctx: &egui::Context, app: &mut App) {
-    egui::CentralPanel::default().show(ctx, |ui| {
+    let mut rui = crate::root_ui(ctx);
+    egui::CentralPanel::default().show(&mut rui, |ui| {
         #[cfg(not(target_os = "android"))]
         {
             ui.horizontal(|ui| {
@@ -144,7 +145,7 @@ fn connect_card(ui: &mut Ui, app: &mut App) {
                         .color(Color32::WHITE),
                 )
                 .fill(theme::ACCENT)
-                .rounding(egui::Rounding::same(10.0)),
+                .corner_radius(egui::CornerRadius::same(10)),
             )
             .clicked();
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -229,12 +230,15 @@ fn own_machine_strip(ui: &mut Ui, app: &mut App) {
                     }))
                     .fill(theme::INSET)
                     .stroke(egui::Stroke::new(1.0_f32, theme::CARD_STROKE))
-                    .rounding(egui::Rounding::same(10.0))
+                    .corner_radius(egui::CornerRadius::same(10))
                     .min_size([col_w.max(120.0), 48.0].into()),
                 )
                 .on_hover_text("Нажмите, чтобы скопировать ID");
             if resp.clicked() {
-                ui.output_mut(|o| o.copied_text = id.to_string());
+                ui.output_mut(|o| {
+                    o.commands
+                        .push(egui::OutputCommand::CopyText(id.to_string()));
+                });
                 app.status_message = "ID скопирован в буфер обмена.".into();
             }
             if online {
@@ -489,11 +493,14 @@ fn copy_chip(ui: &mut Ui, app: &mut App, text: &str) {
             egui::Button::new(theme::mono(text).size(13.0).color(theme::TEXT))
                 .fill(theme::INSET)
                 .stroke(egui::Stroke::new(1.0_f32, theme::CARD_STROKE))
-                .rounding(egui::Rounding::same(8.0)),
+                .corner_radius(egui::CornerRadius::same(8)),
         )
         .on_hover_text("Нажмите, чтобы скопировать адрес");
     if resp.clicked() {
-        ui.output_mut(|o| o.copied_text = text.to_string());
+        ui.output_mut(|o| {
+            o.commands
+                .push(egui::OutputCommand::CopyText(text.to_string()));
+        });
         app.status_message = "Адрес скопирован в буфер обмена.".into();
         app.status_is_error = false;
     }
@@ -541,9 +548,9 @@ fn history_card(ui: &mut Ui, app: &mut App) {
             history_header(ui, app);
             ui.add_space(4.0);
 
-            egui::TopBottomPanel::bottom("history_caption")
-                .frame(egui::Frame::none())
-                .show_inside(ui, |ui| {
+            egui::Panel::bottom("history_caption")
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
                     ui.separator();
                     ui.add_space(4.0);
                     ui.label(
@@ -555,8 +562,8 @@ fn history_card(ui: &mut Ui, app: &mut App) {
                 });
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::none())
-                .show_inside(ui, |ui| {
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
                     if app.book.history().is_empty() {
                         empty_note(ui);
                     } else {
@@ -637,10 +644,10 @@ fn empty_note(ui: &mut Ui) {
 /// подключиться?». Affordance: card-style inset fill + the violet «↻»
 /// (a phone has no hover, the row must look pressable on its own).
 fn history_row(ui: &mut Ui, app: &mut App, h: &opacusr_client::addressbook::HistoryEntry) {
-    let row = egui::Frame::none()
+    let row = egui::Frame::NONE
         .fill(theme::INSET)
-        .rounding(egui::Rounding::same(8.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {

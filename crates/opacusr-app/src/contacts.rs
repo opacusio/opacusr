@@ -20,21 +20,22 @@ pub fn contacts_panel(ctx: &Context, app: &mut App) {
     if !app.show_contacts {
         return;
     }
-    egui::SidePanel::right("contacts_drawer")
+    let mut rui = crate::root_ui(ctx);
+    egui::Panel::right("contacts_drawer")
         .resizable(true)
-        .width_range(300.0..=520.0)
-        .default_width(340.0)
+        .size_range(300.0..=520.0)
+        .default_size(340.0)
         .frame(theme::drawer_frame())
-        .show(ctx, |ui| {
+        .show(&mut rui, |ui| {
             if theme::drawer_header(ui, "Контакты") {
                 app.show_contacts = false;
             }
             ui.add_space(4.0);
 
             // Search, AnyDesk-style, pinned above the list.
-            egui::TopBottomPanel::top("contacts_search")
-                .frame(egui::Frame::none())
-                .show_inside(ui, |ui| {
+            egui::Panel::top("contacts_search")
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
                     ui.add_sized(
                         [ui.available_width(), 26.0],
                         egui::TextEdit::singleline(&mut app.contacts_search)
@@ -44,9 +45,9 @@ pub fn contacts_panel(ctx: &Context, app: &mut App) {
                 });
 
             // «Add contact» section, pinned at the bottom of the drawer.
-            egui::TopBottomPanel::bottom("contacts_add")
-                .frame(egui::Frame::none())
-                .show_inside(ui, |ui| {
+            egui::Panel::bottom("contacts_add")
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
                     ui.separator();
                     ui.add_space(3.0);
                     egui::CollapsingHeader::new(
@@ -59,8 +60,8 @@ pub fn contacts_panel(ctx: &Context, app: &mut App) {
                 });
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::none())
-                .show_inside(ui, |ui| {
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
                         .show(ui, |ui| {

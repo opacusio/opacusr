@@ -79,15 +79,16 @@ pub fn show_system_bar_insets(ctx: &egui::Context) {
         return;
     }
     let ppp = ctx.pixels_per_point();
+    let mut rui = crate::root_ui(ctx);
     if status_px > 0 {
-        egui::TopBottomPanel::top("inset_status_bar")
-            .exact_height(status_px as f32 / ppp)
-            .show(ctx, |_| {});
+        egui::Panel::top("inset_status_bar")
+            .exact_size(status_px as f32 / ppp)
+            .show(&mut rui, |_| {});
     }
     if nav_px > 0 {
-        egui::TopBottomPanel::bottom("inset_nav_bar")
-            .exact_height(nav_px as f32 / ppp)
-            .show(ctx, |_| {});
+        egui::Panel::bottom("inset_nav_bar")
+            .exact_size(nav_px as f32 / ppp)
+            .show(&mut rui, |_| {});
     }
 }
 

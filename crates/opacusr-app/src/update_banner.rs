@@ -91,7 +91,8 @@ pub fn paint(ctx: &egui::Context) {
         return;
     };
 
-    egui::TopBottomPanel::top("opacusr_update_banner").show(ctx, |ui| {
+    let mut rui = crate::root_ui(ctx);
+    egui::Panel::top("opacusr_update_banner").show(&mut rui, |ui| {
         ui.add_space(5.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;

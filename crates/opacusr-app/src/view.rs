@@ -23,11 +23,15 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
     // hit-testing, so a tap on a floating button used to ALSO click the
     // remote desktop at that point.
     let mut overlay: Vec<egui::Rect> = Vec::new();
+    // egui 0.35: panels are shown inside a Ui (not on the Context) —
+    // one shared root Ui so the toolbar/sidebar/keys-strip/central
+    // panels stack and reserve space like the pre-0.35 ctx path.
+    let mut rui = crate::root_ui(ctx);
 
     // ---- toolbar ---------------------------------------------------------
     if !s.fullscreen {
         let mut toolbar_rect = egui::Rect::NOTHING;
-        egui::TopBottomPanel::top("session_toolbar").show(ctx, |ui| {
+        egui::Panel::top("session_toolbar").show(&mut rui, |ui| {
             session_toolbar(ui, s, cfg);
             toolbar_rect = ui.min_rect();
         });
@@ -41,10 +45,10 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
         s.panel_chat || s.panel_files || s.panel_term || s.panel_stats || s.panel_tunnel;
     if sidebar_open {
         let mut side_rect = egui::Rect::NOTHING;
-        egui::SidePanel::right("session_sidebar")
-            .min_width(280.0)
-            .default_width(320.0)
-            .show(ctx, |ui| {
+        egui::Panel::right("session_sidebar")
+            .min_size(280.0)
+            .default_size(320.0)
+            .show(&mut rui, |ui| {
                 if s.panel_stats {
                     stats_panel(ui, s);
                     ui.separator();
@@ -75,7 +79,7 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
     // over the video instead (see fullscreen_overlays).
     if s.panel_keys && !s.fullscreen {
         let mut keys_rect = egui::Rect::NOTHING;
-        egui::TopBottomPanel::bottom("session_keys_strip").show(ctx, |ui| {
+        egui::Panel::bottom("session_keys_strip").show(&mut rui, |ui| {
             keys_strip(ui, s);
             keys_rect = ui.min_rect();
         });
@@ -83,7 +87,7 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
     }
 
     // ---- remote view -----------------------------------------------------
-    egui::CentralPanel::default().show(ctx, |ui| {
+    egui::CentralPanel::default().show(&mut rui, |ui| {
         session_view(ui, s, &overlay);
     });
 
@@ -212,7 +216,7 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
                     continue;
                 }
                 if ui.toggle_value(flag, label).clicked() {
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
@@ -381,10 +385,21 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
             .on_hover_text("Терминал хоста");
         ui.toggle_value(&mut s.panel_stats, "📊")
             .on_hover_text("Статистика");
+        // egui 0.35: Response::enabled became a read-only method, so the
+        // disabled state is applied at widget creation via add_enabled
+        // (a disabled toggle never registers the click — the old
+        // «toggle off if unavailable» guard below is now unreachable
+        // belt-and-braces).
         let mut tunnel_btn = ui
-            .toggle_value(&mut s.panel_tunnel, "🔗")
+            .add_enabled(
+                s.tunnel_available,
+                egui::Button::selectable(s.panel_tunnel, "🔗"),
+            )
             .on_hover_text("TCP-туннели (перенаправление портов)");
-        tunnel_btn.enabled = s.tunnel_available;
+        if tunnel_btn.clicked() {
+            s.panel_tunnel = !s.panel_tunnel;
+            tunnel_btn.mark_changed();
+        }
         if s.panel_tunnel && !s.tunnel_available {
             s.panel_tunnel = false;
         }
@@ -527,7 +542,7 @@ fn fullscreen_overlays(
                             ("📊 Статистика", &mut s.panel_stats),
                         ] {
                             if ui.toggle_value(flag, label).clicked() {
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                         ui.separator();
@@ -704,6 +719,7 @@ fn session_view(ui: &mut egui::Ui, s: &mut SessionHandle, overlay: &[egui::Rect]
         rect,
         2.0,
         egui::Stroke::new(1.0_f32, Color32::from_gray(90)),
+        egui::StrokeKind::Middle,
     );
 
     // Remote cursor overlay: the host's pointer, drawn on top of the
@@ -833,7 +849,7 @@ fn capture_input(
 
     // While a popup (⋯ menu, screen selector) is open, egui owns every
     // pointer/touch event — nothing goes to the remote desktop.
-    let popup_open = response.ctx.memory(|m| m.any_popup_open());
+    let popup_open = response.ctx.any_popup_open();
     // Chrome surfaces (toolbar, sidebar, keys strip, floating overlays):
     // raw touches bypass egui's widget hit-testing, so a tap on a
     // floating button would otherwise ALSO click the remote desktop at
@@ -1050,7 +1066,28 @@ fn capture_input(
     // Wheel: fractional deltas accumulate in `wheel_acc` and go out as
     // whole 8-px notches — the old per-event `-(x as i32) / 8` turned
     // every slow trackpad/phone swipe into a zero-delta no-op.
-    let scroll = response.ctx.input(|i| i.raw_scroll_delta);
+    // egui 0.35 dropped InputState::raw_scroll_delta; rebuild the raw
+    // wheel total from the raw MouseWheel events (same unit conversion
+    // egui applies: lines → points via InputOptions::line_scroll_speed,
+    // pages → viewport height). The remote side decides what shift does
+    // with the wheel, so egui's UI-centric shift→horizontal rewrite is
+    // intentionally not replicated here.
+    let page_h = response.ctx.viewport_rect().height();
+    let scroll = response.ctx.input(|i| {
+        let line_speed = egui::InputOptions::default().line_scroll_speed;
+        i.raw
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                    egui::MouseWheelUnit::Point => *delta,
+                    egui::MouseWheelUnit::Line => line_speed * *delta,
+                    egui::MouseWheelUnit::Page => egui::vec2(delta.x * page_h, delta.y * page_h),
+                }),
+                _ => None,
+            })
+            .fold(egui::Vec2::ZERO, |acc, d| acc + d)
+    });
     if scroll != egui::Vec2::ZERO {
         if let Some((x, y)) = pointer
             .filter(|p| !popup_open && !on_chrome(*p))
@@ -1639,7 +1676,7 @@ mod tests {
         let mut cfg = AgentConfig::default();
 
         let ctx = egui::Context::default();
-        let img = egui::ColorImage::new([64, 48], Color32::from_rgb(40, 40, 60));
+        let img = egui::ColorImage::new([64, 48], vec![Color32::from_rgb(40, 40, 60); 64 * 48]);
         let tex = ctx.load_texture("frame", img, egui::TextureOptions::default());
 
         for (label, fullscreen, with_tex) in [
@@ -1651,8 +1688,8 @@ mod tests {
             s.fullscreen = fullscreen;
             s.texture = with_tex.then(|| tex.clone());
             for _ in 0..3 {
-                let out = ctx.run(egui::RawInput::default(), |ctx| {
-                    session_ui(ctx, &mut s, &mut cfg);
+                let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    session_ui(ui.ctx(), &mut s, &mut cfg);
                 });
                 assert!(
                     !out.shapes.is_empty(),
@@ -1679,8 +1716,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut ever_painted = false;
         for _pass in 0..6 {
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
-                session_ui(ctx, &mut s, &mut cfg);
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                session_ui(ui.ctx(), &mut s, &mut cfg);
             });
             if !out.shapes.is_empty() {
                 ever_painted = true;
@@ -1764,8 +1801,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut ever_painted = false;
         for _pass in 0..4 {
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
-                session_ui(ctx, &mut s, &mut cfg);
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                session_ui(ui.ctx(), &mut s, &mut cfg);
             });
             if !out.shapes.is_empty() {
                 ever_painted = true;
