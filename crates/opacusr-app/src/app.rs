@@ -1130,55 +1130,69 @@ impl App {
             self.focus_password = true;
             return;
         }
-        let settings = self.meeting_settings();
-        let (meet_tx, meet_rx) = tokio::sync::mpsc::unbounded_channel::<MeetingEvent>();
-        let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (ui_events_tx, ui_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = self.ctx.clone();
-        self.rt.spawn(async move {
-            match SessionClient::create_meeting_offer(&settings).await {
-                Ok(offer) => {
-                    let _ = meet_tx.send(MeetingEvent::Offer {
-                        code: offer.code().to_string(),
-                        answer_tx,
-                    });
-                    // Cancel = the UI dropped its meeting state, the
-                    // answer channel closes, this task exits and the
-                    // offer's peer connection dies with it.
-                    if let Some(answer) = answer_rx.recv().await {
-                        match offer.complete(&answer, settings).await {
-                            Ok((client, mut events)) => {
-                                ctx.request_repaint();
-                                let run_task = tokio::spawn(client.run(cmd_rx));
-                                // The session handle must exist before
-                                // the first forwarded event arrives.
-                                let _ = meet_tx.send(MeetingEvent::Established(Box::new(
-                                    SessionHandle::new(cmd_tx, ui_events_rx),
-                                )));
-                                forward_events(&mut events, &ui_events_tx).await;
-                                let _ = run_task.await;
-                            }
-                            Err(e) => {
-                                let _ = meet_tx.send(MeetingEvent::Failed(format!(
-                                    "Подключение по коду не удалось: {e}"
-                                )));
+        // iOS: the WebRTC stack is not compiled there (nix 0.26 is
+        // macOS-only in its socket layer) — meeting codes cannot work,
+        // say so honestly instead of shipping a dead panel.
+        #[cfg(target_os = "ios")]
+        {
+            self.status_message =
+                "Коды встречи недоступны на iOS: стек WebRTC не собирается для этой платформы"
+                    .into();
+            self.status_is_error = true;
+            return;
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let settings = self.meeting_settings();
+            let (meet_tx, meet_rx) = tokio::sync::mpsc::unbounded_channel::<MeetingEvent>();
+            let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (ui_events_tx, ui_events_rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = self.ctx.clone();
+            self.rt.spawn(async move {
+                match SessionClient::create_meeting_offer(&settings).await {
+                    Ok(offer) => {
+                        let _ = meet_tx.send(MeetingEvent::Offer {
+                            code: offer.code().to_string(),
+                            answer_tx,
+                        });
+                        // Cancel = the UI dropped its meeting state, the
+                        // answer channel closes, this task exits and the
+                        // offer's peer connection dies with it.
+                        if let Some(answer) = answer_rx.recv().await {
+                            match offer.complete(&answer, settings).await {
+                                Ok((client, mut events)) => {
+                                    ctx.request_repaint();
+                                    let run_task = tokio::spawn(client.run(cmd_rx));
+                                    // The session handle must exist before
+                                    // the first forwarded event arrives.
+                                    let _ = meet_tx.send(MeetingEvent::Established(Box::new(
+                                        SessionHandle::new(cmd_tx, ui_events_rx),
+                                    )));
+                                    forward_events(&mut events, &ui_events_tx).await;
+                                    let _ = run_task.await;
+                                }
+                                Err(e) => {
+                                    let _ = meet_tx.send(MeetingEvent::Failed(format!(
+                                        "Подключение по коду не удалось: {e}"
+                                    )));
+                                }
                             }
                         }
                     }
+                    Err(e) => {
+                        let _ = meet_tx.send(MeetingEvent::Failed(format!(
+                            "Не удалось создать код подключения: {e}"
+                        )));
+                    }
                 }
-                Err(e) => {
-                    let _ = meet_tx.send(MeetingEvent::Failed(format!(
-                        "Не удалось создать код подключения: {e}"
-                    )));
-                }
-            }
-        });
-        self.meeting = Some(MeetingStage::Generating);
-        self.meeting_detail = None;
-        self.meeting_events = Some(meet_rx);
-        self.status_message = "Создаю код подключения…".into();
-        self.status_is_error = false;
+            });
+            self.meeting = Some(MeetingStage::Generating);
+            self.meeting_detail = None;
+            self.meeting_events = Some(meet_rx);
+            self.status_message = "Создаю код подключения…".into();
+            self.status_is_error = false;
+        }
     }
 
     /// «Подключить» in the meeting panel: feed the pasted answer code
@@ -1215,9 +1229,11 @@ impl App {
     /// SessionSettings for the meeting-code connect: everything the CTA
     /// path configures except TURN (no signaling endpoint exists here
     /// to mint credentials) and the proxy (a signaling/relay-only
-    /// concern — WebRTC rides ICE directly).
+    /// concern — WebRTC rides ICE directly). iOS never calls this (the
+    /// meeting flow is stubbed there) and the `webrtc` field itself is
+    /// cfg'd out of the settings struct.
+    #[cfg(not(target_os = "ios"))]
     fn meeting_settings(&self) -> SessionSettings {
-        #[cfg(not(target_os = "ios"))]
         let webrtc = opacusr_transport::webrtc::WebRtcConfig {
             ice_servers: self
                 .config
@@ -1240,7 +1256,6 @@ impl App {
                 (!t.is_empty()).then(|| t.to_string())
             },
             proxy: None,
-            #[cfg(not(target_os = "ios"))]
             webrtc,
             print_dispatch: None,
             identity: device_identity(),
