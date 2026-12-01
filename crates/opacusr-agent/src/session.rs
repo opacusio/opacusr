@@ -129,6 +129,13 @@ pub struct SessionConfig {
     pub record: bool,
     /// Directory for session recording files.
     pub record_dir: PathBuf,
+    /// Print channel (proto v12): watch `print_spool_dir` and offer the
+    /// documents there to this session's viewer. View-only sessions get
+    /// the channel too — printing pushes TO the viewer and touches
+    /// nothing on the host.
+    pub print_redirect: bool,
+    /// Spool directory the watcher scans for printable documents.
+    pub print_spool_dir: PathBuf,
     /// Shared auth-failure limiter (rate limiting + lockout). One instance
     /// per accept path (signaling / LAN), shared by all its sessions.
     pub auth_gate: Option<Arc<AuthGate>>,
@@ -555,6 +562,26 @@ async fn run_session(
 
     // Outbound queue (terminal output, engine replies, ...).
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+
+    // Print channel (proto v12): one watcher per session scans the spool
+    // dir and drives offer → accept → chunks → result through the same
+    // outbound queue. Inbound Print replies are forwarded to it by the
+    // loop below; at session teardown `print_replies` is dropped and the
+    // watcher exits cooperatively, releasing any claimed document back
+    // into the spool (Reply::Gone paths) — no abort, so a mid-job claim
+    // is never orphaned.
+    let print_replies = if cfg.print_redirect {
+        let (r_tx, r_rx) = mpsc::unbounded_channel::<crate::print::PrintReply>();
+        tokio::spawn(crate::print::run_spool_watcher(
+            cfg.print_spool_dir.clone(),
+            out_tx.clone(),
+            r_rx,
+            events.clone(),
+        ));
+        Some(r_tx)
+    } else {
+        None
+    };
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1000 / fps as u64));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clip_ticker = tokio::time::interval(std::time::Duration::from_millis(1000));
@@ -1185,6 +1212,24 @@ async fn run_session(
                     }
                     Message::Pause(p) => paused = p,
                     Message::Ping(n) => session.send_msg(&Message::Pong(n)).await?,
+                    // Print-channel replies (proto v12): forwarded to the
+                    // spool watcher. Allowed in view-only sessions too —
+                    // printing pushes TO the viewer.
+                    Message::PrintAccept(a) => {
+                        if let Some(tx) = &print_replies {
+                            let _ = tx.send(crate::print::PrintReply::Accept(a.id));
+                        }
+                    }
+                    Message::PrintResult(r) => {
+                        if let Some(tx) = &print_replies {
+                            let _ = tx.send(crate::print::PrintReply::Result(r));
+                        }
+                    }
+                    Message::PrintCancel(c) => {
+                        if let Some(tx) = &print_replies {
+                            let _ = tx.send(crate::print::PrintReply::Cancel(c));
+                        }
+                    }
                     Message::Bye(_) => { reason = "viewer disconnected".into(); break; }
                     other => {
                         // File transfer + terminal messages.
@@ -1336,6 +1381,9 @@ async fn run_session(
     for (_, c) in tunnels.drain() {
         c.abort();
     }
+    // The print watcher exits cooperatively when this sender drops (any
+    // mid-job claim is released on its Reply::Gone paths).
+    drop(print_replies);
     Ok(reason)
 }
 

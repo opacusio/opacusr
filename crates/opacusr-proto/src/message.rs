@@ -647,6 +647,99 @@ pub enum Message {
     /// controller (the «Авто» preset undoes a previous manual setting);
     /// `false` = disable it again. The host answers with `QualityTier`.
     AdaptiveQuality(bool),
+
+    // --- print channel (proto v12; appended last so bincode discriminants
+    // of every earlier variant stay stable) ---
+    /// Host → viewer: offer a document for printing on the viewer's local
+    /// printer (`PrintFormat`, size, SHA-256). The viewer answers with
+    /// [`Message::PrintAccept`] (chunks follow) or
+    /// [`Message::PrintResult`] with `ok = false` (refused).
+    PrintOffer(PrintOffer),
+    /// Viewer → host: accept the print offer — the host streams the
+    /// document as [`Message::PrintChunk`]s immediately.
+    PrintAccept(PrintAccept),
+    /// Host → viewer: one chunk of the offered document.
+    PrintChunk(PrintChunk),
+    /// Viewer → host: final verdict for one print job — refusal (before
+    /// `PrintAccept`), a SHA-256/integrity failure, or the outcome of the
+    /// local print dispatch. Exactly one per job.
+    PrintResult(PrintResult),
+    /// Either side: abort a print job (host timeout while the viewer
+    /// decides, viewer refuses mid-stream, session teardown).
+    PrintCancel(PrintCancel),
+}
+
+/// Document format of a print job ([`PrintOffer`]). Drives the viewer's
+/// local dispatch (CUPS `lp` and the Windows print verb both handle these
+/// natively); new formats must be appended so bincode discriminants stay
+/// stable across versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrintFormat {
+    /// PDF document (what print-to-PDF queues and virtual printers emit).
+    Pdf,
+    /// PNG image (screenshot-style documents).
+    Png,
+}
+
+/// Host → viewer: offer a document to print on the viewer's local
+/// printer. `sha256` covers the whole document so the viewer can verify
+/// integrity before anything touches paper. `chunk_size` bytes ride in
+/// every [`PrintChunk`] except the last.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintOffer {
+    /// Sender-unique within one session.
+    pub id: u32,
+    /// Human-readable document name (spool file name; never a path).
+    pub name: String,
+    pub format: PrintFormat,
+    /// Exact document length across all chunks.
+    pub size: u64,
+    pub chunk_size: u32,
+    pub sha256: [u8; 32],
+}
+
+/// Viewer → host: accept a print offer ([`PrintOffer`]). The host streams
+/// the document as [`PrintChunk`]s right away; the verdict comes back as
+/// [`PrintResult`]. There is no resume: a job that fails is simply
+/// re-offered (the spool file stays on the host).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PrintAccept {
+    pub id: u32,
+}
+
+/// Host → viewer: one chunk of a print document. `seq` counts chunks
+/// from 0; the transport is reliable and ordered, so the viewer enforces
+/// strict ordering and the declared total.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintChunk {
+    pub id: u32,
+    pub seq: u64,
+    pub data: Vec<u8>,
+}
+
+/// Viewer → host: the final verdict for one print job — either the
+/// refusal/failure (before or during the transfer) or the outcome of the
+/// local print dispatch. Exactly one `PrintResult` per job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintResult {
+    pub id: u32,
+    /// `true` = the document reached the local print system.
+    pub ok: bool,
+    /// Local printer that took the job when known (`lp -d`-style name);
+    /// `None` = the platform default printer (the usual case).
+    pub printer: Option<String>,
+    /// Refusal/integrity/dispatch error when `ok = false`.
+    pub error: Option<String>,
+}
+
+/// Either side → other: abort a print job (the host gives up while the
+/// viewer's user is deciding, the viewer refuses mid-stream, or the
+/// session is being torn down). The receiving side drops its job state;
+/// the spool file on the host stays for the next attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintCancel {
+    pub id: u32,
+    pub reason: String,
 }
 
 /// Host → viewer: the adaptive-quality controller's current state.

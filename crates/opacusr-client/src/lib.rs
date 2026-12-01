@@ -2,6 +2,7 @@
 //! exchange chat/files/terminal — as a library used by the GUI and tests.
 
 pub mod addressbook;
+pub mod print;
 pub mod session;
 
 #[cfg(feature = "audio")]

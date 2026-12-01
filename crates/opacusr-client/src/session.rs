@@ -102,6 +102,13 @@ pub enum Command {
     Ping,
     PushFile(PathBuf),
     CancelTransfer(u32),
+    /// Accept the pending print offer (proto v12): the host streams the
+    /// document right away and the viewer prints it locally. Id is the
+    /// one from `ClientEvent::PrintIncoming`.
+    PrintAccept(u32),
+    /// Refuse the pending print offer (answers with
+    /// `PrintResult { ok = false }`).
+    PrintRefuse(u32),
     TermOpen {
         rows: u16,
         cols: u16,
@@ -189,6 +196,31 @@ pub enum ClientEvent {
         ok: bool,
     },
     FtFailed {
+        id: u32,
+        reason: String,
+    },
+    /// Host → viewer (proto v12 print channel): the host offers a
+    /// document for printing on this machine. The UI should prompt;
+    /// `Command::PrintAccept` / `Command::PrintRefuse` answer it.
+    /// Skipped entirely when `SessionSettings.auto_accept_print` is on.
+    PrintIncoming {
+        id: u32,
+        name: String,
+        size: u64,
+        format: message::PrintFormat,
+    },
+    /// A print job finished: `ok` = the document reached the local print
+    /// system, `printer` = the queue when known, `error` = refusal/
+    /// integrity/dispatch failure.
+    PrintDone {
+        id: u32,
+        ok: bool,
+        printer: Option<String>,
+        error: Option<String>,
+    },
+    /// The host aborted a pending/in-flight print job (timeout while the
+    /// user was deciding, or session teardown).
+    PrintCancelled {
         id: u32,
         reason: String,
     },
@@ -283,6 +315,10 @@ pub struct SessionSettings {
     pub display_name: String,
     pub download_dir: PathBuf,
     pub auto_accept_files: bool,
+    /// Accept incoming print jobs ([`Command::PrintAccept`] without a
+    /// UI prompt). Default `false` — the UI prompts, because a print job
+    /// is a physical side effect (paper) on the viewer's machine.
+    pub auto_accept_print: bool,
     /// Two-way clipboard synchronization.
     pub clipboard_sync: bool,
     /// RFC 6238 code typed by the user (hosts with 2FA verify it in
@@ -297,6 +333,11 @@ pub struct SessionSettings {
     /// stack is not compiled and `Auto` always rides the TCP relay.
     #[cfg(not(target_os = "ios"))]
     pub webrtc: WebRtcConfig,
+    /// Override for the local print dispatch (the protocol print channel,
+    /// proto v12). `None` (production) uses the real platform hand-off —
+    /// CUPS `lp` / the Windows print verb (see [`crate::print`]); tests
+    /// inject a recorder instead of touching paper.
+    pub print_dispatch: Option<crate::print::PrintDispatch>,
 }
 
 impl Default for SessionSettings {
@@ -310,6 +351,7 @@ impl Default for SessionSettings {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("OpacusR-Received"),
             auto_accept_files: true,
+            auto_accept_print: false,
             clipboard_sync: true,
             totp: None,
             proxy: None,
@@ -319,8 +361,17 @@ impl Default for SessionSettings {
                     "stun:stun.l.google.com:19302",
                 ])],
             },
+            print_dispatch: None,
         }
     }
+}
+
+/// Print channel (proto v12): one job this viewer is tracking — an offer
+/// awaiting the user's decision (`assembler: None`) or an in-flight
+/// document transfer. Print jobs are strictly serial per session.
+struct PendingPrint {
+    offer: message::PrintOffer,
+    assembler: Option<opacusr_transport::print::PrintAssembler>,
 }
 
 /// Internal message from a local tunnel socket (or its accept loop) into
@@ -495,6 +546,10 @@ pub struct SessionClient {
     next_clip_xfer: u32,
     /// Reassembly of inbound chunked clipboard transfers.
     clip_chunks: ChunkAssembler,
+    /// Print channel (proto v12): the one job this viewer is tracking —
+    /// an offer awaiting the user's decision (assembler `None`) or an
+    /// in-flight document transfer. Print jobs are strictly serial.
+    pending_print: Option<PendingPrint>,
     /// Audio playback (created lazily on the first `AudioFrame`).
     #[cfg(feature = "audio")]
     player: Option<crate::audio::AudioPlayer>,
@@ -818,6 +873,7 @@ impl SessionClient {
             clip_applied: None,
             next_clip_xfer: 1,
             clip_chunks: ChunkAssembler::default(),
+            pending_print: None,
             #[cfg(feature = "audio")]
             player: None,
             audio_volume: 1.0,
@@ -1146,6 +1202,69 @@ impl SessionClient {
                 id,
                 reason: "cancelled by user".into(),
             }),
+            Command::PrintAccept(id) => {
+                // Turn the pending offer into an assembler and tell the
+                // host to stream. No pending offer / stale id → ignore.
+                match self.pending_print.as_mut() {
+                    Some(p) if p.offer.id == id && p.assembler.is_none() => {
+                        match opacusr_transport::print::PrintAssembler::new(
+                            id,
+                            &p.offer.name,
+                            p.offer.size,
+                            p.offer.sha256,
+                        ) {
+                            Ok(a) => {
+                                p.assembler = Some(a);
+                                Message::PrintAccept(message::PrintAccept { id })
+                            }
+                            Err(e) => {
+                                let _ = self.events.send(ClientEvent::PrintDone {
+                                    id,
+                                    ok: false,
+                                    printer: None,
+                                    error: Some(e.clone()),
+                                });
+                                self.pending_print = None;
+                                Message::PrintResult(message::PrintResult {
+                                    id,
+                                    ok: false,
+                                    printer: None,
+                                    error: Some(e),
+                                })
+                            }
+                        }
+                    }
+                    _ => return Ok(true),
+                }
+            }
+            Command::PrintRefuse(id) => {
+                let matched = self
+                    .pending_print
+                    .as_ref()
+                    .is_some_and(|p| p.offer.id == id);
+                if !matched {
+                    return Ok(true);
+                }
+                let pending = self.pending_print.take().expect("checked above");
+                if let Some(mut a) = pending.assembler {
+                    a.cancel();
+                }
+                // Closure for the UI prompt: without this event the
+                // bottom panel would stay on screen forever after a
+                // refusal (it is cleared only on PrintDone/PrintCancelled).
+                let _ = self.events.send(ClientEvent::PrintDone {
+                    id,
+                    ok: false,
+                    printer: None,
+                    error: Some("refused by user".into()),
+                });
+                Message::PrintResult(message::PrintResult {
+                    id,
+                    ok: false,
+                    printer: None,
+                    error: Some("refused by user".into()),
+                })
+            }
             Command::TermOpen { rows, cols } => {
                 let id = self.next_term_id;
                 self.next_term_id += 1;
@@ -1267,7 +1386,112 @@ impl SessionClient {
         Ok(self.composite.clone())
     }
 
-    /// Returns `Some(closed)` when the session must end.
+    /// Start an accepted print job: build the assembler from the verified
+    /// offer and tell the host to stream the document.
+    async fn begin_print(&mut self, offer: message::PrintOffer) {
+        let id = offer.id;
+        match opacusr_transport::print::PrintAssembler::new(
+            id,
+            &offer.name,
+            offer.size,
+            offer.sha256,
+        ) {
+            Ok(a) => {
+                self.pending_print = Some(PendingPrint {
+                    assembler: Some(a),
+                    offer,
+                });
+                let _ = self
+                    .session
+                    .send_msg(&Message::PrintAccept(message::PrintAccept { id }))
+                    .await;
+            }
+            Err(e) => {
+                let _ = self
+                    .session
+                    .send_msg(&Message::PrintResult(message::PrintResult {
+                        id,
+                        ok: false,
+                        printer: None,
+                        error: Some(e.clone()),
+                    }))
+                    .await;
+                let _ = self.events.send(ClientEvent::PrintDone {
+                    id,
+                    ok: false,
+                    printer: None,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    /// The document is fully assembled and digest-verified: dispatch it to
+    /// the local print system (blocking subprocess — moved off the async
+    /// worker) and answer the host with the final `PrintResult`.
+    async fn finish_print(&mut self) {
+        let Some(pending) = self.pending_print.as_mut() else {
+            return;
+        };
+        let id = pending.offer.id;
+        let Some(assembler) = pending.assembler.take() else {
+            return;
+        };
+        match assembler.finish() {
+            Ok(path) => {
+                let dispatch = self.settings.print_dispatch.clone();
+                let outcome = match dispatch {
+                    Some(d) => tokio::task::spawn_blocking(move || (d.0)(&path))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("dispatch task: {e}"))),
+                    None => tokio::task::spawn_blocking(move || crate::print::dispatch_file(&path))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("dispatch task: {e}"))),
+                };
+                let (ok, printer, error) = match &outcome {
+                    Ok(pr) => (true, pr.clone(), None),
+                    Err(e) => (false, None, Some(e.clone())),
+                };
+                let _ = self
+                    .session
+                    .send_msg(&Message::PrintResult(message::PrintResult {
+                        id,
+                        ok,
+                        printer: printer.clone(),
+                        error: error.clone(),
+                    }))
+                    .await;
+                let _ = self.events.send(ClientEvent::PrintDone {
+                    id,
+                    ok,
+                    printer,
+                    error,
+                });
+                self.pending_print = None;
+            }
+            Err(e) => {
+                self.pending_print = None;
+                let _ = self
+                    .session
+                    .send_msg(&Message::PrintResult(message::PrintResult {
+                        id,
+                        ok: false,
+                        printer: None,
+                        error: Some(e.clone()),
+                    }))
+                    .await;
+                let _ = self.events.send(ClientEvent::PrintDone {
+                    id,
+                    ok: false,
+                    printer: None,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    /// Inbound message → event: returns `Some(closed)` when the session
+    /// must end (host `Bye`, transport error…).
     async fn handle_message(&mut self, msg: Message) -> Option<ClientEvent> {
         match msg {
             Message::VideoFrame(frame) => {
@@ -1501,6 +1725,114 @@ impl SessionClient {
                     capture_ms: h.capture_ms,
                     target_fps: h.target_fps,
                 });
+            }
+            Message::PrintOffer(o) => {
+                // One job at a time; oversized offers are refused
+                // outright (the host enforces the same cap, this is the
+                // viewer-side belt against a hostile peer).
+                if let Some(p) = &self.pending_print {
+                    let _ = self
+                        .session
+                        .send_msg(&Message::PrintResult(message::PrintResult {
+                            id: o.id,
+                            ok: false,
+                            printer: None,
+                            error: Some(format!(
+                                "busy: a print job is already in progress (id {})",
+                                p.offer.id
+                            )),
+                        }))
+                        .await;
+                } else if o.size > opacusr_transport::print::MAX_DOC_BYTES {
+                    let _ = self
+                        .session
+                        .send_msg(&Message::PrintResult(message::PrintResult {
+                            id: o.id,
+                            ok: false,
+                            printer: None,
+                            error: Some(format!(
+                                "document too large: {} bytes (limit {})",
+                                o.size,
+                                opacusr_transport::print::MAX_DOC_BYTES
+                            )),
+                        }))
+                        .await;
+                } else if self.settings.auto_accept_print {
+                    self.begin_print(o).await;
+                } else {
+                    let _ = self.events.send(ClientEvent::PrintIncoming {
+                        id: o.id,
+                        name: o.name.clone(),
+                        size: o.size,
+                        format: o.format,
+                    });
+                    self.pending_print = Some(PendingPrint {
+                        offer: o,
+                        assembler: None,
+                    });
+                }
+            }
+            Message::PrintChunk(c) => {
+                let Some(pending) = self.pending_print.as_mut() else {
+                    // Stray chunks with no job → tell the host the job is
+                    // gone (it may have cancelled while we were mid-job).
+                    let _ = self
+                        .session
+                        .send_msg(&Message::PrintCancel(message::PrintCancel {
+                            id: c.id,
+                            reason: "no print job in progress".into(),
+                        }))
+                        .await;
+                    return None;
+                };
+                if pending.offer.id != c.id {
+                    return None; // stale chunk of an already-finished job
+                }
+                let Some(assembler) = pending.assembler.as_mut() else {
+                    return None; // job completing/finishing, ignore tail
+                };
+                match assembler.push(c.seq, &c.data) {
+                    Ok(false) => {}
+                    Ok(true) => self.finish_print().await,
+                    Err(e) => {
+                        let id = pending.offer.id;
+                        if let Some(a) = pending.assembler.as_mut() {
+                            a.cancel();
+                        }
+                        self.pending_print = None;
+                        let _ = self
+                            .session
+                            .send_msg(&Message::PrintResult(message::PrintResult {
+                                id,
+                                ok: false,
+                                printer: None,
+                                error: Some(e.clone()),
+                            }))
+                            .await;
+                        let _ = self.events.send(ClientEvent::PrintDone {
+                            id,
+                            ok: false,
+                            printer: None,
+                            error: Some(e),
+                        });
+                    }
+                }
+            }
+            Message::PrintCancel(c) => {
+                let matched = self
+                    .pending_print
+                    .as_ref()
+                    .is_some_and(|p| p.offer.id == c.id);
+                if matched {
+                    let pending = self.pending_print.take().expect("checked above");
+                    if let Some(mut a) = pending.assembler {
+                        a.cancel();
+                    }
+                    let _ = self.events.send(ClientEvent::PrintCancelled {
+                        id: c.id,
+                        reason: c.reason.clone(),
+                    });
+                }
             }
             other => {
                 // File-transfer machinery (replies go straight to the wire).

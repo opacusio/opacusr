@@ -15,6 +15,7 @@ pub mod auth;
 pub mod chunk;
 pub mod ft;
 pub mod lockout;
+pub mod print;
 pub mod proxy;
 pub mod relay;
 pub mod secure;

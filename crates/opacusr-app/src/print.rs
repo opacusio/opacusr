@@ -1,16 +1,12 @@
-//! Viewer-side printing (privacy of scope: v1 prints the **current
-//! frame** of the remote screen to the viewer's local printer — no
-//! protocol channel, no host involvement).
+//! Viewer-side printing (v1: print the **current frame** of the remote
+//! screen to the viewer's local printer — no host involvement; the
+//! protocol print channel of proto v12 rides the same OS hand-off in
+//! [`opacusr_client::print`]).
 //!
 //! The frame is encoded to PNG (lossless), written to the platform temp
 //! directory as `opacusr-print-<unix_secs>.png` and handed to the OS
-//! print path:
-//!
-//! * **Linux / macOS** — `lp <file>` (CUPS). Missing `lp` / no default
-//!   printer surfaces as an `Err` with the command's stderr.
-//! * **Windows** — PowerShell `Start-Process -Verb Print` on the PNG,
-//!   which opens the association's print flow (Photo Viewer / default
-//!   app with a print dialog).
+//! print path (`lp` on unix, the PowerShell print verb on Windows —
+//! see `opacusr_client::print::dispatch_file`).
 //!
 //! The file is intentionally kept (not deleted) so the user has the
 //! exact printed artifact; it lives in the temp dir and is cleaned by
@@ -61,76 +57,17 @@ pub(crate) fn encode_png(
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Hand `path` to the platform print system (CUPS `lp` on unix,
-/// PowerShell `Start-Process -Verb Print` on Windows).
+/// Hand `path` to the platform print system — delegated to
+/// [`opacusr_client::print::dispatch_file`] (CUPS `lp` on unix, the
+/// PowerShell print verb on Windows; shared with the proto v12 print
+/// channel).
 pub(crate) fn dispatch_to_printer(path: &std::path::Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let (program, args) = print_command_unix();
-        let out = std::process::Command::new(program)
-            .args(&args)
-            .arg(path)
-            .output()
-            .map_err(|e| format!("cannot run {program} (is CUPS installed?): {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let err = err.trim();
-            let err = if err.is_empty() { "lp failed" } else { err };
-            return Err(format!("{program}: {err}"));
-        }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        let (program, args) = print_command_windows(path);
-        let out = std::process::Command::new(program)
-            .args(&args)
-            .output()
-            .map_err(|e| format!("cannot run {program}: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let err = err.trim();
-            let err = if err.is_empty() {
-                "print verb failed"
-            } else {
-                err
-            };
-            return Err(err.to_string());
-        }
-        Ok(())
-    }
-}
-
-/// CUPS print command: `(program, fixed args)`; the file path is appended
-/// by the caller.
-#[cfg(unix)]
-pub(crate) fn print_command_unix() -> (&'static str, Vec<&'static str>) {
-    ("lp", Vec::new())
-}
-
-/// PowerShell print command for `path` (file path is embedded, so this is
-/// Windows-only and not unit-tested on other platforms).
-#[cfg(windows)]
-pub(crate) fn print_command_windows(path: &std::path::Path) -> (&'static str, Vec<String>) {
-    (
-        "powershell",
-        vec![format!(
-            "-NoProfile -Command Start-Process -FilePath '{}' -Verb Print",
-            path.display()
-        )],
-    )
+    opacusr_client::print::dispatch_file(path).map(|_| ())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unix_print_command_is_lp() {
-        let (program, args) = print_command_unix();
-        assert_eq!(program, "lp");
-        assert!(args.is_empty());
-    }
 
     #[test]
     fn temp_path_has_the_expected_shape() {

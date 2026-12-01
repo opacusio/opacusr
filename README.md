@@ -34,6 +34,7 @@ Commercial remote-desktop tools route your sessions through the vendor's cloud. 
 | **Audio** — Windows: system sound (WASAPI loopback); Linux/macOS: mic; Opus 48 kHz mono ~32 kbps | ✅ |
 | Remote mouse & keyboard control | ✅ |
 | File transfer (chunked, resumable, SHA-256 verified) | ✅ |
+| **Remote printing (proto v12)** — host spool dir → viewer's local printer after an explicit per-job prompt (SHA-256 verified, 100 MiB cap) | ✅ |
 | Chat | ✅ |
 | Interactive terminal (PTY: ConPTY / openpty) | ✅ |
 | Unattended access (password, challenge-response) | ✅ |

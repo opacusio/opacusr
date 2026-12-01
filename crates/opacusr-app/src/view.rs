@@ -11,6 +11,79 @@ use crate::app::SessionHandle;
 use crate::theme;
 use opacusr_agent::config::AgentConfig;
 
+/// One pending print offer (proto v12 print channel) rendered as a
+/// bottom prompt in the session UI; the user answers with
+/// «Печать» (`Command::PrintAccept`) or «Отказать» (`Command::PrintRefuse`).
+#[derive(Clone)]
+pub struct PrintPrompt {
+    pub id: u32,
+    pub name: String,
+    pub size: u64,
+    pub format: opacusr_proto::message::PrintFormat,
+}
+
+/// Human-readable size for the print prompt (КБ/МБ).
+pub fn print_size_label(size: u64) -> String {
+    if size >= 1024 * 1024 {
+        format!("{:.1} МБ", size as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} КБ", size as f64 / 1024.0)
+    }
+}
+
+/// Bottom prompt for an incoming print job (proto v12): the host pushes
+/// a document and NOTHING is printed until the user accepts here — a
+/// print job is a physical side effect on the viewer's machine.
+fn print_prompt_panel(ui: &mut egui::Ui, s: &mut SessionHandle, offer: &PrintPrompt) {
+    egui::Frame::group(ui.style())
+        .fill(Color32::from_rgb(35, 38, 44))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(90, 110, 150)))
+        .show(ui, |ui| {
+            ui.set_max_width(560.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("🖨")
+                        .color(Color32::from_rgb(120, 190, 255))
+                        .size(18.0),
+                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Хост хочет напечатать документ на вашем принтере")
+                            .strong(),
+                    );
+                    ui.label(egui::RichText::new(format!(
+                        "«{}» — {} ({})",
+                        offer.name,
+                        print_size_label(offer.size),
+                        match offer.format {
+                            opacusr_proto::message::PrintFormat::Pdf => "PDF",
+                            opacusr_proto::message::PrintFormat::Png => "PNG",
+                        }
+                    )));
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("🖨 Печать").strong())
+                            .fill(Color32::from_rgb(48, 96, 160)),
+                    )
+                    .clicked()
+                {
+                    let _ = s.commands.send(Command::PrintAccept(offer.id));
+                    s.status = format!("печать: задание «{}» принято…", offer.name);
+                    // The prompt stays until the job completes (chunks
+                    // stream right after the accept).
+                }
+                if ui.button("Отказать").clicked() {
+                    let _ = s.commands.send(Command::PrintRefuse(offer.id));
+                    s.status = "печать: задание отклонено".into();
+                }
+            });
+        });
+}
+
 /// Session screen: central remote view + toggleable right sidebar.
 /// The chrome-less «⛶» mode hides the toolbar and the sidebar so the
 /// remote view fills the whole window; on Android it also hides the
@@ -84,6 +157,20 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
             keys_rect = ui.min_rect();
         });
         overlay.push(keys_rect);
+    }
+
+    // ---- print prompt (proto v12 print channel) --------------------------
+    // Nothing prints until the user answers this; the panel sits above
+    // the keys strip and below the toolbar and is registered as an
+    // overlay so touches on it never reach the remote desktop.
+    let pending_offer = s.pending_print.clone();
+    if let Some(offer) = &pending_offer {
+        let mut pr_rect = egui::Rect::NOTHING;
+        egui::Panel::bottom("session_print_prompt").show(&mut rui, |ui| {
+            print_prompt_panel(ui, s, offer);
+            pr_rect = ui.min_rect();
+        });
+        overlay.push(pr_rect);
     }
 
     // ---- remote view -----------------------------------------------------

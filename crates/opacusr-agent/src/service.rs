@@ -810,6 +810,8 @@ impl AgentService {
             totp_secret: self.cfg.totp_secret.clone(),
             record: self.cfg.record,
             record_dir: self.cfg.record_dir.clone(),
+            print_redirect: self.cfg.print_redirect,
+            print_spool_dir: self.cfg.print_spool_dir.clone(),
             tunnel: crate::tunnel::TunnelPolicy::parse(&self.cfg.tunnel),
             auth_gate: Some(gate.clone()),
         };

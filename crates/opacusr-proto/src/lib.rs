@@ -65,7 +65,18 @@ pub use signal::*;
 /// the previous frame (`width`/`height` still describe the whole stream).
 /// The layout change is why the version bumps: pre-v11 peers would misparse
 /// every frame; the strict handshake keeps mixed pairs apart.
-pub const PROTO_VERSION: u32 = 11;
+///
+/// v12 (0.19.0 WIP, M1 «Printing» — protocol print channel): five new
+/// messages for the print channel (`PrintOffer`/`PrintAccept`/`PrintChunk`/
+/// `PrintResult`/`PrintCancel` plus the `PrintFormat` document format tag).
+/// The host pushes a document (today: a file dropped into the print-spool
+/// directory; per-platform virtual printers land in the same directory
+/// later) to the connected viewer, which prints it on its local printer
+/// after an explicit accept. All variants are appended, so the bincode
+/// discriminants of every earlier message stay stable; the version bump
+/// keeps pre-v12 peers (who could not decode the new variants) from
+/// ever receiving them.
+pub const PROTO_VERSION: u32 = 12;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";

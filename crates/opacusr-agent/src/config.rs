@@ -272,6 +272,16 @@ pub struct AgentConfig {
     pub record: bool,
     /// Directory for session recordings (default `~/OpacusR-Recordings`).
     pub record_dir: PathBuf,
+    /// Print channel (proto v12): documents dropped into `print_spool_dir`
+    /// are offered to the connected viewer and, after its explicit
+    /// accept, printed on ITS local printer. The viewer always prompts
+    /// first (auto-accept is opt-in there), so the host-side switch only
+    /// arms the channel.
+    pub print_redirect: bool,
+    /// Spool directory the print channel watches (default
+    /// `~/OpacusR-Print`). Today it is fed by hand (or a print-to-PDF
+    /// queue); the per-platform virtual printers land here later.
+    pub print_spool_dir: PathBuf,
     /// Host-side TCP tunneling for viewers (SSH-style local forwarding):
     /// `off` | `loopback` (targets must resolve to the host's loopback
     /// interface — safe default) | `any` (arbitrary targets). View-only
@@ -399,6 +409,8 @@ impl Default for AgentConfig {
             totp_secret: None,
             record: false,
             record_dir: crate::config::data_root().join("OpacusR-Recordings"),
+            print_redirect: true,
+            print_spool_dir: crate::config::data_root().join("OpacusR-Print"),
             tunnel: "loopback".into(),
             last_peer_id: None,
             machine_key: None,

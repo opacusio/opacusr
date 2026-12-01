@@ -115,6 +115,8 @@ async fn full_session_over_tcp() {
             totp_secret: None,
             record: false,
             record_dir: std::env::temp_dir(),
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
             host_id: None,
@@ -449,6 +451,8 @@ async fn totp_second_factor_is_enforced() {
                 totp_secret: Some(TOTP_SECRET.into()),
                 record: false,
                 record_dir: std::env::temp_dir(),
+                print_redirect: false,
+                print_spool_dir: std::env::temp_dir(),
                 tunnel: TunnelPolicy::Off,
                 auth_gate: None,
                 host_id: None,
@@ -552,6 +556,8 @@ async fn clipboard_image_garbage_is_dropped_gracefully() {
             totp_secret: None,
             record: false,
             record_dir: std::env::temp_dir(),
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Off,
             auth_gate: None,
             host_id: None,
@@ -656,6 +662,8 @@ async fn session_recording_writes_mp4() {
             totp_secret: None,
             record: true,
             record_dir: dir_for_host,
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Off,
             auth_gate: None,
             host_id: None,
@@ -809,6 +817,8 @@ async fn tcp_tunnel_echo_roundtrip() {
             totp_secret: None,
             record: false,
             record_dir: std::env::temp_dir(),
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: None,
             host_id: None,
@@ -964,6 +974,8 @@ async fn tunnel_refused_in_view_only() {
             totp_secret: None,
             record: false,
             record_dir: std::env::temp_dir(),
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: None,
             host_id: None,
@@ -1079,6 +1091,8 @@ async fn adaptive_tier_and_chunked_clipboard_over_tcp() {
             totp_secret: None,
             record: false,
             record_dir: std::env::temp_dir(),
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Off,
             auth_gate: None,
             host_id: None,
@@ -1406,6 +1420,8 @@ async fn incremental_region_stream_composites_patches() {
             totp_secret: None,
             record: false,
             record_dir: std::env::temp_dir(),
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
             host_id: None,
@@ -1526,4 +1542,249 @@ async fn incremental_region_stream_composites_patches() {
 
     let _ = cmd_tx.send(Command::Disconnect);
     host.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Print channel (proto v12): host spool → viewer printer
+// ---------------------------------------------------------------------------
+
+/// Shared harness for the print-channel tests: host + viewer over TCP,
+/// the print channel armed on the host side with a dedicated spool dir.
+struct PrintHarness {
+    _dir: std::path::PathBuf,
+    spool: std::path::PathBuf,
+    cmd_tx: mpsc::UnboundedSender<Command>,
+    events: mpsc::UnboundedReceiver<ClientEvent>,
+    host_events: mpsc::UnboundedReceiver<HostEvent>,
+    host: tokio::task::JoinHandle<()>,
+    dispatch_log: Arc<Mutex<Vec<std::path::PathBuf>>>,
+}
+
+async fn spawn_print_session(tag: &str, auto_accept_print: bool) -> PrintHarness {
+    let dir = std::env::temp_dir().join(format!("opacusr-e2e-print-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spool = dir.join("spool");
+    std::fs::create_dir_all(&spool).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let (host_events_tx, host_events_rx) = mpsc::unbounded_channel();
+    let (_host_cmd_tx, host_cmd_rx) = mpsc::unbounded_channel();
+    // Clones for the host task: `dir`/`spool` are still needed for the
+    // harness below (downloads dir, spool assertions).
+    let host_dir = dir.clone();
+    let host_spool = spool.clone();
+    let host = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let cfg = SessionConfig {
+            password: Some(PASSWORD.into()),
+            display_name: "e2e-print-host".into(),
+            fps: 30,
+            jpeg_quality: 80,
+            scale_percent: 100,
+            download_dir: host_dir.clone(),
+            auto_accept_files: true,
+            codec: opacusr_agent::session::CodecChoice::Auto,
+            view_only: false,
+            clipboard_sync: false,
+            adaptive_quality: false,
+            incremental_encode: false,
+            region_max_percent: 25,
+            audio: false,
+            audio_device: String::new(),
+            lock_input: false,
+            privacy_mode: false,
+            totp_secret: None,
+            record: false,
+            record_dir: host_dir,
+            print_redirect: true,
+            print_spool_dir: host_spool,
+            tunnel: TunnelPolicy::Off,
+            auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
+            host_id: None,
+        };
+        let session = SecureSession::new(Box::new(TcpTransport::from_stream(sock)), None);
+        SessionHost {
+            cfg,
+            events: host_events_tx,
+            commands: host_cmd_rx,
+        }
+        .run(
+            session,
+            Box::new(TestSource::new(320, 200)),
+            Box::new(RecordingInjector::new()),
+            Box::new(TestCursor::new((320, 200))),
+        )
+        .await;
+    });
+
+    let dispatch_log: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_for_dispatch = dispatch_log.clone();
+    let settings = SessionSettings {
+        password: PASSWORD.into(),
+        display_name: "e2e-print-viewer".into(),
+        download_dir: dir.join("downloads"),
+        auto_accept_files: true,
+        auto_accept_print,
+        clipboard_sync: false,
+        // No paper in CI: the dispatch hook records the file and reports
+        // the queue name instead of touching a printer.
+        print_dispatch: Some(opacusr_client::print::PrintDispatch(Arc::new(
+            move |path| {
+                log_for_dispatch.lock().unwrap().push(path.to_path_buf());
+                Ok(Some("TestPrinter".to_string()))
+            },
+        ))),
+        ..Default::default()
+    };
+    let (client, events) = SessionClient::connect_direct(&addr, settings)
+        .await
+        .unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    // Fire-and-forget: dropping the JoinHandle detaches the runner task.
+    let _runner = tokio::spawn(client.run(cmd_rx));
+
+    PrintHarness {
+        _dir: dir,
+        spool,
+        cmd_tx,
+        events,
+        host_events: host_events_rx,
+        host,
+        dispatch_log,
+    }
+}
+
+/// Wait for one client event matching `pred` (bounded).
+async fn wait_event<F>(events: &mut mpsc::UnboundedReceiver<ClientEvent>, mut pred: F, secs: u64)
+where
+    F: FnMut(&ClientEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while tokio::time::Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, events.recv()).await {
+            Ok(Some(ev)) => {
+                if pred(&ev) {
+                    return;
+                }
+            }
+            _ => break,
+        }
+    }
+    panic!("expected client event never arrived");
+}
+
+/// Wait for one host notice containing `needle` (bounded).
+async fn wait_notice(events: &mut mpsc::UnboundedReceiver<HostEvent>, needle: &str, secs: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while tokio::time::Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, events.recv()).await {
+            Ok(Some(HostEvent::Notice(n))) => {
+                if n.contains(needle) {
+                    return;
+                }
+            }
+            // Non-Notice host events (Started, Ended, Ft, …) ride the
+            // same channel — skip them, keep waiting for the needle.
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    panic!("expected host notice containing {needle:?} never arrived");
+}
+
+/// Drop a document into the spool and wait until the host's watcher has
+/// picked it up (the offer side) — the file must disappear from the
+/// spool root only AFTER the verdict, so here we just wait for the offer
+/// to reach the client by watching the client-side effect instead.
+fn plant_document(spool: &std::path::Path, name: &str, body: &[u8]) {
+    std::fs::write(spool.join(name), body).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn print_channel_auto_accept_prints_and_consumes() {
+    let mut h = spawn_print_session("auto", true).await;
+    plant_document(&h.spool, "report.pdf", b"%PDF-1.4 opacusr e2e print");
+
+    // The viewer auto-accepts; the dispatch hook must receive the
+    // assembled document (extension preserved) and the session reports
+    // success on both ends.
+    wait_event(
+        &mut h.events,
+        |ev| matches!(ev, ClientEvent::PrintDone { ok: true, .. }),
+        30,
+    )
+    .await;
+    let log = h.dispatch_log.lock().unwrap().clone();
+    assert_eq!(log.len(), 1, "exactly one dispatch: {log:?}");
+    let printed_name = log[0]
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap()
+        .to_string();
+    assert!(
+        printed_name.ends_with("report.pdf"),
+        "extension preserved for the platform print verb: {printed_name}"
+    );
+    // The delivered job leaves the spool.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && h.spool.join("report.pdf").exists() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !h.spool.join("report.pdf").exists(),
+        "delivered document consumed from the spool"
+    );
+    wait_notice(&mut h.host_events, "printed", 15).await;
+
+    let _ = h.cmd_tx.send(Command::Disconnect);
+    h.host.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn print_channel_prompt_refusal_releases_document() {
+    // auto_accept_print = false → the UI prompt event fires; refusing
+    // answers PrintResult { ok = false } and the document STAYS in the
+    // spool for the next attempt.
+    let mut h = spawn_print_session("refuse", false).await;
+    plant_document(&h.spool, "secret.pdf", b"%PDF-1.4 must not be printed");
+
+    let mut refused_id = 0u32;
+    wait_event(
+        &mut h.events,
+        |ev| match ev {
+            ClientEvent::PrintIncoming { id, name, .. } => {
+                refused_id = *id;
+                name == "secret.pdf"
+            }
+            _ => false,
+        },
+        30,
+    )
+    .await;
+    let _ = h.cmd_tx.send(Command::PrintRefuse(refused_id));
+
+    wait_event(
+        &mut h.events,
+        |ev| matches!(ev, ClientEvent::PrintDone { ok: false, .. }),
+        15,
+    )
+    .await;
+    let log = h.dispatch_log.lock().unwrap().clone();
+    assert!(log.is_empty(), "nothing may reach a printer on refusal");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && !h.spool.join("secret.pdf").exists() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        h.spool.join("secret.pdf").exists(),
+        "refused document released back into the spool"
+    );
+    wait_notice(&mut h.host_events, "refused", 15).await;
+
+    let _ = h.cmd_tx.send(Command::Disconnect);
+    h.host.abort();
 }

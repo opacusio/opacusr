@@ -181,9 +181,35 @@ Screen capture APIs drop the pointer, so the host polls it separately (Win32 `Ge
 | `CursorShape` | host→viewer | id (shape serial), width, height, hotspot x/y, RGBA bytes |
 | `CursorPos` | host→viewer | x, y (hotspot, i32), visible, shape id |
 
+### Printing (0.19.0 WIP, proto v12)
+
+Host-side print redirect: printable documents (`.pdf`, `.png`) dropped into the host's print-spool directory are offered to the connected viewer and, after its explicit accept, printed on the **viewer's** local printer (CUPS `lp` / the Windows print verb — the same OS hand-off as the v1 frame print). View-only sessions get the channel too — printing pushes TO the viewer and touches nothing on the host.
+
+```
+host (spool watcher)                     viewer
+────┘ PrintOffer {id, name, format, size, chunk_size, sha256:32} ──►
+                       (user decides — nothing prints until then)
+◄──  PrintAccept {id}            chunks stream right after
+PrintChunk {id, seq, data≤64KiB} ──►   strict order, no ack window
+PrintChunk …                     ──►   viewer reassembles + verifies SHA-256
+◄──  PrintResult {id, ok, printer, error}   final verdict, exactly one
+     (either side may abort: PrintCancel {id, reason})
+```
+
+The transport is reliable + ordered, so chunks need no ack window: out-of-order or oversized chunks are protocol bugs and abort the job. Documents are hard-capped at 100 MiB on both sides; a viewer busy with another print job (jobs are strictly serial) or facing an oversized offer answers `PrintResult { ok = false }` immediately. The host consumes the spool file ONLY on a delivered `ok = true` verdict — every refusal, timeout (120 s for the accept, 600 s for the print result) or disconnect releases the file back into the spool for the next attempt. The viewer never prints without its user's explicit prompt answer unless the session was configured with `auto_accept_print` (opt-in — a print job is a physical side effect: paper).
+
+| Message | Direction | Fields |
+| --- | --- | --- |
+| `PrintOffer` | host→viewer | id, name (bare file name), format (`Pdf`/`Png`), size, chunk_size, sha256 |
+| `PrintAccept` | viewer→host | id |
+| `PrintChunk` | host→viewer | id, seq (0-based, strict order), data ≤ 64 KiB |
+| `PrintResult` | viewer→host | id, ok, printer (queue name when known), error |
+| `PrintCancel` | both | id, reason |
+
 ## 5. Versioning
 
 - `proto_version` (u32) in `Hello` must match exactly for now; incompatible bumps will be accompanied by a negotiated fallback in a future release.
 - The framed format (`[channel][len][payload]`) is stable; new `Message` variants must be appended to the enum to keep bincode discriminants compatible within a minor version.
 - proto v9 (0.11.0): the payload codec moved from bincode 1.x to bincode 2.x `config::standard()` (varint integers). The framing, the handshake shape and all `Message`/`SignalMessage` types are unchanged; only the byte encoding of payloads differs. The single source of the configuration is `opacusr_proto::framing::bincode_config()`. The mDNS TXT `proto` record (LAN discovery) carries the same number, so mismatched peers are filtered out before anyone dials.
 - proto v11 (0.19.0 WIP): `VideoFrame` gained a trailing `region: Option<FrameRect>` — the dirty-region patch of the H.264 incremental/region encode. When set, `data` carries only that rectangle (`width`/`height` stay the stream size) and the viewer composites it over the previous picture; identical ticks send nothing at all. The struct layout change is why the version bumps — pre-v11 peers would misparse every frame; the strict handshake keeps mixed pairs apart (bincode discriminants of existing `Message` variants are untouched).
+- proto v12 (0.19.0 WIP): five new `Message` variants for the print channel (`PrintOffer`/`PrintAccept`/`PrintChunk`/`PrintResult`/`PrintCancel`) plus the `PrintFormat` document-format tag. All variants are appended, so the bincode discriminants of every earlier message stay stable; the version bump keeps pre-v12 peers (who could not decode the new variants) from ever receiving them.

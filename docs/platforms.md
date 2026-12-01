@@ -113,6 +113,13 @@ mechanisms, picked per session with fail-open degradation:
   the Hardware Dev Center) is the release-distribution follow-up — the
   test-signed artifact stays CI-only.
 
+## Printing
+
+Printing is a viewer-side OS hand-off; the paper never leaves the viewer's machine.
+
+- **Dispatch (both the v1 frame print and the proto v12 channel):** Linux/macOS — CUPS `lp <file>`; Windows — PowerShell `Start-Process -Verb Print` on the file, which opens the association's print flow (Adobe Reader for PDF, the Photos print dialog for PNG, …). `lp` missing / no printer configured surfaces as an honest error in the UI, never a panic.
+- **Proto v12 print channel** (`print_redirect`, spool dir `~/OpacusR-Print` by default): documents dropped into the host's spool dir are offered to the connected viewer and print on ITS local printer after an explicit prompt (the desktop viewer always asks; `auto_accept_print` is an opt-in setting). Documents are assembled to a temp file with the extension preserved (the Windows verb dispatches by association), SHA-256-verified before dispatch, hard-capped at 100 MiB. The spool file is consumed only on a delivered success verdict; every refusal/timeout/disconnect releases it back.
+
 ## Headless / CI usage
 
 Both sides can run without any real display or input device:

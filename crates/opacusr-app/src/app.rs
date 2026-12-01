@@ -29,6 +29,9 @@ pub struct RemoteCursor {
 pub struct SessionHandle {
     pub commands: UnboundedSender<Command>,
     pub events: UnboundedReceiver<ClientEvent>,
+    /// Pending print offer (proto v12 print channel) awaiting the
+    /// user's decision — rendered as a bottom prompt in the session UI.
+    pub pending_print: Option<crate::view::PrintPrompt>,
     pub screen: (u32, u32),
     pub texture: Option<TextureHandle>,
     pub rtt: u32,
@@ -175,6 +178,7 @@ impl SessionHandle {
         Self {
             commands,
             events,
+            pending_print: None,
             screen: (1280, 720),
             texture: None,
             rtt: 0,
@@ -774,6 +778,10 @@ impl App {
                     display_name: display_name.clone(),
                     download_dir: download_dir.clone(),
                     auto_accept_files: true,
+                    // A print job is a physical side effect (paper): the
+                    // desktop viewer always prompts (the bottom panel in
+                    // the session view) instead of auto-accepting.
+                    auto_accept_print: false,
                     clipboard_sync,
                     totp: totp.clone(),
                     proxy: if proxy_raw.is_empty() {
@@ -783,6 +791,7 @@ impl App {
                     },
                     #[cfg(not(target_os = "ios"))]
                     webrtc,
+                    print_dispatch: None,
                 }
             };
 
@@ -1602,6 +1611,56 @@ impl eframe::App for App {
                     }
                 }
                 ClientEvent::TunnelClosed { .. } => {}
+                ClientEvent::PrintIncoming {
+                    id,
+                    name,
+                    size,
+                    format,
+                } => {
+                    sess.pending_print = Some(crate::view::PrintPrompt {
+                        id,
+                        name,
+                        size,
+                        format,
+                    });
+                    sess.status = format!(
+                        "хост хочет напечатать «{}» ({}) — подтвердите внизу",
+                        sess.pending_print
+                            .as_ref()
+                            .map(|p| p.name.as_str())
+                            .unwrap_or(""),
+                        crate::view::print_size_label(
+                            sess.pending_print.as_ref().map(|p| p.size).unwrap_or(0),
+                        ),
+                    );
+                }
+                ClientEvent::PrintDone {
+                    id,
+                    ok,
+                    printer,
+                    error,
+                } => {
+                    if sess.pending_print.as_ref().is_some_and(|p| p.id == id) {
+                        sess.pending_print = None;
+                    }
+                    if ok {
+                        sess.status = match &printer {
+                            Some(p) => format!("печать: документ отправлен на «{p}»"),
+                            None => "печать: документ отправлен на принтер по умолчанию".into(),
+                        };
+                    } else {
+                        sess.status = format!(
+                            "печать не выполнена: {}",
+                            error.unwrap_or_else(|| "unknown".into())
+                        );
+                    }
+                }
+                ClientEvent::PrintCancelled { id, reason } => {
+                    if sess.pending_print.as_ref().is_some_and(|p| p.id == id) {
+                        sess.pending_print = None;
+                        sess.status = format!("задание печати отменено хостом: {reason}");
+                    }
+                }
                 ClientEvent::QualityTier {
                     tier,
                     fps,
