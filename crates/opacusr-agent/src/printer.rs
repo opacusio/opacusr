@@ -307,8 +307,18 @@ mod backend_tests {
         device_uri: Option<&str>,
         stdin: Option<&[u8]>,
     ) -> (i32, String, String) {
-        let script =
-            std::env::temp_dir().join(format!("opacusr-backend-test-{}.sh", std::process::id()));
+        // All backend tests run in ONE process (cargo test, parallel
+        // threads), so a pid-only name made them write, run and DELETE
+        // the SAME temp file — a fast sibling could unlink it between
+        // our write() and sh's open() ("cannot open ...: No such file"),
+        // seen once on CI. A per-call counter makes each invocation
+        // independent.
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let script = std::env::temp_dir().join(format!(
+            "opacusr-backend-test-{}-{}.sh",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::write(&script, BACKEND_SCRIPT).expect("write script");
         let mut cmd = Command::new("sh");
         cmd.arg(&script).args(args);
