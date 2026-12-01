@@ -164,8 +164,16 @@ async fn full_session_over_tcp() {
                 view_only,
                 screens,
                 audio_available,
+                transport,
                 ..
-            } => (host_name, screen, view_only, screens, audio_available),
+            } => (
+                host_name,
+                screen,
+                view_only,
+                screens,
+                audio_available,
+                transport,
+            ),
             other => panic!("expected Connected, got {other:?}"),
         }
     })
@@ -180,6 +188,13 @@ async fn full_session_over_tcp() {
         "test source exposes exactly one screen"
     );
     assert!(!connected.4, "audio is disabled in this test config");
+    // The direct dial rides plain TCP — the snapshot the «Соединение»
+    // row renders must name the LAN rung, not a signaling route.
+    assert!(
+        connected.5.starts_with("tcp("),
+        "direct dial transport snapshot: {}",
+        connected.5
+    );
 
     // Video frames flow with the expected geometry.
     let mut frames = 0u32;

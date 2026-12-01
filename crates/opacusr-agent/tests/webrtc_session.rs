@@ -108,7 +108,11 @@ async fn full_session_over_webrtc_via_signaling() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     tokio::spawn(client.run(cmd_rx));
 
-    // Connected → first frame → prove the media channel really works.
+    // Connected (with the transport snapshot) → first frame → prove the
+    // media channel really works. The snapshot must name the WebRTC
+    // rung (loopback ICE yields host candidates on both sides, so the
+    // suffix is p2p — asserted loosely to stay robust against stats
+    // hiccups).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let (mut connected, mut got_frame) = (false, false);
     loop {
@@ -117,7 +121,13 @@ async fn full_session_over_webrtc_via_signaling() {
         }
         let ev = tokio::time::timeout_at(deadline, events.recv()).await;
         match ev {
-            Ok(Some(ClientEvent::Connected { .. })) => connected = true,
+            Ok(Some(ClientEvent::Connected { transport, .. })) => {
+                connected = true;
+                assert!(
+                    transport.starts_with("webrtc("),
+                    "webrtc transport snapshot: {transport}"
+                );
+            }
             Ok(Some(ClientEvent::Frame { .. })) => got_frame = true,
             Ok(Some(_)) => {}
             Ok(None) => panic!("event stream closed (connected={connected})"),

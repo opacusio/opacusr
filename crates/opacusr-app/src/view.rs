@@ -1312,6 +1312,19 @@ fn stats_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
             ui.label(name);
             ui.end_row();
 
+            ui.label("Соединение");
+            ui.label(match s.transport.as_deref() {
+                Some(t) => describe_channel(t),
+                None => "—".to_string(),
+            })
+            .on_hover_text(
+                "Какой путь лестницы подключений выиграл и несёт сессию \
+                 (LAN напрямую → WebRTC P2P/STUN → WebRTC через TURN → \
+                 TCP-релей). Снимок на момент подключения: реконнекты ICE \
+                 посреди сессии подпись не обновляют.",
+            );
+            ui.end_row();
+
             ui.label("Поток");
             ui.label(format!("{}×{} px", s.stream_res.0, s.stream_res.1));
             ui.end_row();
@@ -1435,6 +1448,25 @@ fn fmt_bitrate(bytes_per_sec: u64) -> String {
         format!("{:.1} Mbit/s", bits as f64 / 1_000_000.0)
     } else {
         format!("{} kbit/s", bits / 1_000)
+    }
+}
+
+/// The stats panel's «Соединение» label: the transport snapshot from
+/// the handshake (`Connected.transport`, see [`Transport::describe`])
+/// mapped to the ladder rung it names. Unknown shapes pass through
+/// verbatim — a future transport is still shown, just untranslated.
+fn describe_channel(raw: &str) -> String {
+    if let Some(addr) = raw.strip_prefix("tcp(").and_then(|s| s.strip_suffix(')')) {
+        format!("LAN напрямую ({addr})")
+    } else if let Some(server) = raw.strip_prefix("relay(").and_then(|s| s.strip_suffix(')')) {
+        format!("TCP-релей ({server})")
+    } else {
+        match raw {
+            "webrtc(dtls,p2p)" => "WebRTC P2P (прямой/STUN)".to_string(),
+            "webrtc(dtls,turn)" => "WebRTC через TURN".to_string(),
+            "webrtc(dtls)" => "WebRTC (путь не определён)".to_string(),
+            other => other.to_string(),
+        }
     }
 }
 
@@ -1896,5 +1928,51 @@ mod tests {
             }
         }
         assert!(ever_painted, "stats panel painted nothing");
+    }
+
+    /// The «Соединение» row: every ladder rung maps to a human label and
+    /// the panel still paints with it set.
+    #[test]
+    fn stats_panel_shows_connection_row() {
+        // Rung mapping.
+        assert_eq!(
+            describe_channel("tcp(192.168.1.5:48312)"),
+            "LAN напрямую (192.168.1.5:48312)"
+        );
+        assert_eq!(
+            describe_channel("webrtc(dtls,p2p)"),
+            "WebRTC P2P (прямой/STUN)"
+        );
+        assert_eq!(describe_channel("webrtc(dtls,turn)"), "WebRTC через TURN");
+        assert_eq!(
+            describe_channel("webrtc(dtls)"),
+            "WebRTC (путь не определён)"
+        );
+        assert_eq!(
+            describe_channel("relay(relay.example.org:34000)"),
+            "TCP-релей (relay.example.org:34000)"
+        );
+        // A future transport passes through verbatim.
+        assert_eq!(describe_channel("quic(host)"), "quic(host)");
+
+        // The panel paints with the row populated.
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = SessionHandle::new(cmd_tx, ev_rx);
+        s.panel_stats = true;
+        s.transport = Some("webrtc(dtls,turn)".into());
+        let mut cfg = AgentConfig::default();
+
+        let ctx = egui::Context::default();
+        let mut ever_painted = false;
+        for _pass in 0..4 {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                session_ui(ui.ctx(), &mut s, &mut cfg);
+            });
+            if !out.shapes.is_empty() {
+                ever_painted = true;
+            }
+        }
+        assert!(ever_painted, "stats panel with transport painted nothing");
     }
 }

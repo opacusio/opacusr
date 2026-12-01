@@ -81,6 +81,9 @@ pub struct SessionHandle {
     pub uploads: Vec<(u32, String, u64, u64)>, // id, name, done, total
     /// Remote display name (from the host handshake).
     pub host_name: String,
+    /// Wire snapshot from the handshake (`Connected.transport`) — the
+    /// ladder rung that won: LAN direct / WebRTC P2P / TURN / TCP relay.
+    pub transport: Option<String>,
     /// Video codec negotiated in `SessionAccept`.
     pub codec: Option<CodecId>,
     /// Host's suggested fps (`SessionAccept.fps_hint`).
@@ -213,6 +216,7 @@ impl SessionHandle {
             term_input: String::new(),
             uploads: Vec::new(),
             host_name: String::new(),
+            transport: None,
             codec: None,
             fps_hint: 0,
             recording: false,
@@ -1426,6 +1430,7 @@ impl eframe::App for App {
                     fps_hint,
                     recording,
                     tunnel,
+                    transport,
                     ..
                 } => {
                     sess.screen = screen;
@@ -1436,6 +1441,10 @@ impl eframe::App for App {
                     sess.fps_hint = fps_hint;
                     sess.recording = recording;
                     sess.tunnel_available = tunnel;
+                    // Which ladder rung won (tcp( / webrtc(dtls,p2p) /
+                    // webrtc(dtls,turn) / relay(...) — the stats panel's
+                    // «Соединение» row.
+                    sess.transport = Some(transport);
                     sess.selected_screen = 0;
                     sess.clipboard_sync = true;
                     sess.status = format!(

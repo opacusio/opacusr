@@ -166,6 +166,12 @@ pub enum ClientEvent {
         /// `true` = the host forwards TCP tunnels for this session
         /// (tunnel policy enabled, full-control session).
         tunnel: bool,
+        /// One-shot snapshot of the wire the session rides, straight
+        /// from [`Transport::describe`]: `tcp(<addr>)` (LAN direct),
+        /// `webrtc(dtls,p2p)` / `webrtc(dtls,turn)` (ICE's nominated
+        /// pair) or `relay(<server>)` — the ladder's winning rung, shown
+        /// in the session stats panel («Соединение»).
+        transport: String,
     },
     /// One decoded video frame. `wire_bytes` is the compressed size on
     /// the wire (for the bitrate meter).
@@ -856,6 +862,7 @@ impl SessionClient {
             fps_hint,
             recording,
             tunnel,
+            transport: session.describe(),
         });
         let (_encoder, decoder) = make_pair(accept.codec);
         let clipboard = if settings.clipboard_sync {

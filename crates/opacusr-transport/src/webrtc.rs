@@ -7,6 +7,7 @@
 //! and ships the full SDP through the OpacusR signaling server. Trickle ICE
 //! is on the roadmap (see docs/roadmap.md).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,12 +18,14 @@ use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::candidate::CandidateType;
 use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::stats::{ICECandidateStats, StatsReportType};
 
 use opacusr_proto::Channel;
 
@@ -59,6 +62,77 @@ impl IceServerConfig {
 #[derive(Debug, Clone, Default)]
 pub struct WebRtcConfig {
     pub ice_servers: Vec<IceServerConfig>,
+}
+
+/// Which ICE path actually carries the session — derived from the
+/// candidate types of the NOMINATED pair (the one packets flow on):
+/// both sides local/reflexive (host, srflx, prflx) = direct P2P
+/// (hole-punched, STUN-assisted), any side relay = TURN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IcePath {
+    /// Stats said nothing (pair or candidate types missing) — shown as
+    /// plain «WebRTC» rather than a wrong claim.
+    #[default]
+    Unknown,
+    /// Direct peer-to-peer UDP (host/STUN candidates on both sides).
+    P2p,
+    /// At least one side rides a TURN relay (symmetric NAT, UDP
+    /// blocked) — the L2 rung of the zero-infra ladder.
+    Turn,
+}
+
+/// Pure classifier over (local id, remote id) of every nominated pair
+/// plus the id → candidate-type map: `Turn` wins if ANY nominated pair
+/// relays (there is exactly one in practice; honesty first).
+fn classify_ice_path<'a>(
+    nominated_pairs: impl Iterator<Item = &'a (String, String)>,
+    candidate_types: &HashMap<String, CandidateType>,
+) -> IcePath {
+    let mut result = IcePath::Unknown;
+    for (local_id, remote_id) in nominated_pairs {
+        let local_relay = candidate_types.get(local_id) == Some(&CandidateType::Relay);
+        let remote_relay = candidate_types.get(remote_id) == Some(&CandidateType::Relay);
+        if local_relay || remote_relay {
+            return IcePath::Turn;
+        }
+        // Both types known and neither relays → direct P2P; a pair with
+        // unknown types keeps the verdict Unknown unless a later pair
+        // proves otherwise.
+        if candidate_types.contains_key(local_id) && candidate_types.contains_key(remote_id) {
+            result = IcePath::P2p;
+        }
+    }
+    result
+}
+
+/// One-shot snapshot right after the connection came up. `describe()`
+/// is sync while `get_stats()` is async, so the answer to «which path
+/// won» is captured here and carried by the transport (mid-session ICE
+/// restarts keep the original label — the UI shows how the session was
+/// established, not a live meter).
+async fn detect_ice_path(pc: &Arc<RTCPeerConnection>) -> IcePath {
+    let report = pc.get_stats().await;
+    let mut nominated: Vec<(String, String)> = Vec::new();
+    let mut candidate_types: HashMap<String, CandidateType> = HashMap::new();
+    for entry in report.reports.values() {
+        match entry {
+            StatsReportType::CandidatePair(p) => {
+                if p.nominated {
+                    nominated.push((p.local_candidate_id.clone(), p.remote_candidate_id.clone()));
+                }
+            }
+            StatsReportType::LocalCandidate(ICECandidateStats {
+                candidate_type, id, ..
+            })
+            | StatsReportType::RemoteCandidate(ICECandidateStats {
+                candidate_type, id, ..
+            }) => {
+                candidate_types.insert(id.clone(), *candidate_type);
+            }
+            _ => {}
+        }
+    }
+    classify_ice_path(nominated.iter(), &candidate_types)
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -307,12 +381,14 @@ impl AnswerPending {
         let (control, rx_ctl) = self.control.take().expect("channels collected above");
         let (media, rx_media) = self.media.take().expect("channels collected above");
         wait_connected(&self.pc).await?;
+        let ice = detect_ice_path(&self.pc).await;
         Ok(WebRtcTransport {
             pc: self.pc,
             control,
             media,
             rx_ctl,
             rx_media,
+            ice,
             ctl_re: Reassembler::new(),
             med_re: Reassembler::new(),
         })
@@ -326,6 +402,9 @@ pub struct WebRtcTransport {
     media: Arc<RTCDataChannel>,
     rx_ctl: mpsc::Receiver<Vec<u8>>,
     rx_media: mpsc::Receiver<Vec<u8>>,
+    /// The ICE path (P2P vs TURN) snapshotted when the connection came
+    /// up — rendered by [`Transport::describe`].
+    ice: IcePath,
     ctl_re: Reassembler,
     med_re: Reassembler,
 }
@@ -345,12 +424,14 @@ impl WebRtcTransport {
         // ICE done ≠ SCTP done: the first handshake send must not race
         // the channels opening (see `wait_channels_open`).
         wait_channels_open(&[control.clone(), media.clone()]).await?;
+        let ice = detect_ice_path(&pc).await;
         Ok(Self {
             pc,
             control,
             media,
             rx_ctl,
             rx_media,
+            ice,
             ctl_re: Reassembler::new(),
             med_re: Reassembler::new(),
         })
@@ -415,10 +496,92 @@ impl Transport for WebRtcTransport {
     }
 
     fn describe(&self) -> String {
-        "webrtc(dtls)".into()
+        match self.ice {
+            IcePath::P2p => "webrtc(dtls,p2p)".into(),
+            IcePath::Turn => "webrtc(dtls,turn)".into(),
+            IcePath::Unknown => "webrtc(dtls)".into(),
+        }
     }
 
     async fn close(&mut self) {
         let _ = self.pc.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn types(pairs: &[(&str, CandidateType)]) -> HashMap<String, CandidateType> {
+        pairs
+            .iter()
+            .map(|(id, t)| ((*id).to_string(), *t))
+            .collect()
+    }
+
+    #[test]
+    fn loopback_pair_is_p2p() {
+        // The e2e webrtc test rides loopback host candidates — the exact
+        // shape the CI leg produces.
+        let cand = types(&[("l1", CandidateType::Host), ("r1", CandidateType::Host)]);
+        let pair = [("l1".to_string(), "r1".to_string())];
+        assert_eq!(classify_ice_path(pair.iter(), &cand), IcePath::P2p);
+    }
+
+    #[test]
+    fn relay_candidate_on_either_side_is_turn() {
+        let cand = types(&[("l", CandidateType::Relay), ("r", CandidateType::Host)]);
+        let pair = [("l".to_string(), "r".to_string())];
+        assert_eq!(classify_ice_path(pair.iter(), &cand), IcePath::Turn);
+
+        let cand = types(&[("l", CandidateType::Host), ("r", CandidateType::Relay)]);
+        let pair = [("l".to_string(), "r".to_string())];
+        assert_eq!(classify_ice_path(pair.iter(), &cand), IcePath::Turn);
+    }
+
+    #[test]
+    fn reflexive_and_peer_reflexive_are_still_p2p() {
+        // srflx = STUN-assisted hole punching (L1), prflx = discovered
+        // during connectivity checks — neither relays traffic.
+        let cand = types(&[
+            ("l", CandidateType::ServerReflexive),
+            ("r", CandidateType::PeerReflexive),
+        ]);
+        let pair = [("l".to_string(), "r".to_string())];
+        assert_eq!(classify_ice_path(pair.iter(), &cand), IcePath::P2p);
+    }
+
+    #[test]
+    fn unknown_candidates_stay_unknown() {
+        let cand = types(&[]);
+        let pair = [("l".to_string(), "r".to_string())];
+        assert_eq!(classify_ice_path(pair.iter(), &cand), IcePath::Unknown);
+        // One side known + not relaying is not enough to claim P2P.
+        let cand = types(&[("l", CandidateType::Host)]);
+        assert_eq!(classify_ice_path(pair.iter(), &cand), IcePath::Unknown);
+        // No nominated pair at all (connection not checked yet).
+        let cand = types(&[("l", CandidateType::Host)]);
+        assert_eq!(
+            classify_ice_path(std::iter::empty(), &cand),
+            IcePath::Unknown
+        );
+    }
+
+    #[test]
+    fn turn_wins_over_p2p_across_pairs() {
+        // Exactly one pair wins per stream, but if the report ever lists
+        // several nominated pairs, a relayed one must not be hidden
+        // behind an earlier direct one.
+        let cand = types(&[
+            ("l1", CandidateType::Host),
+            ("r1", CandidateType::Host),
+            ("l2", CandidateType::Relay),
+            ("r2", CandidateType::Host),
+        ]);
+        let pairs = [
+            ("l1".to_string(), "r1".to_string()),
+            ("l2".to_string(), "r2".to_string()),
+        ];
+        assert_eq!(classify_ice_path(pairs.iter(), &cand), IcePath::Turn);
     }
 }

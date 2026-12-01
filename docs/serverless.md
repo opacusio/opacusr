@@ -27,9 +27,14 @@ same free-tunneled host over TCP when TURN is unavailable.
 ## 2. The connection ladder (automatic path selection)
 
 The viewer probes paths top-down and uses the first one that completes the
-session handshake. The active mode is shown in the UI ("LAN direct",
-"P2P (STUN)", "Relay (TURN)"), so the user always knows what is carrying
-the session.
+session handshake. The winning rung is shown in the session stats panel's
+«Соединение» row (the transport snapshot the handshake reports):
+«LAN напрямую (addr)» for L0, «WebRTC P2P (прямой/STUN)» for L1,
+«WebRTC через TURN» for L2 and «TCP-релей (server)» for L3 — so the user
+always knows what is carrying the session. The label is a connect-time
+snapshot (read from the nominated ICE pair's candidate types); mid-session
+ICE restarts keep it. The connect status line additionally streams the
+dialing progress («путь i/N: …»).
 
 | # | Path | Needs | Monthly cost | When it wins |
 | --- | --- | --- | --- | --- |
@@ -197,4 +202,5 @@ public if ever needed. The LAN mode (`ip:port`) also works over the
 
 **Verification:** `curl https://<tunnel>/health` must answer
 `opacusr-server <version> — peers: N`; `opacusr-agent id` lists one ID per
-endpoint; the GUI status line shows which endpoint of the ladder connected.
+endpoint; the session stats panel's «Соединение» row names the ladder rung
+that won (see §2).
