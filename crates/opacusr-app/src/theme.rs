@@ -6,7 +6,8 @@
 //! `section`, `accent_button`) shared by the home screen and the host
 //! panel.
 
-use egui::{Context, FontData, FontDefinitions, Rounding, Stroke, Ui, Vec2};
+use egui::{Context, CornerRadius, FontData, FontDefinitions, Stroke, Ui, Vec2};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------
 // Palette (from the Rev 3 mockup, download/opacusr-design/)
@@ -72,12 +73,15 @@ pub fn install_visuals_each_frame(ctx: &Context) {
 
 fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("carlito".into(), FontData::from_static(CARLITO_REG));
-    fonts
-        .font_data
-        .insert("carlito-bold".into(), FontData::from_static(CARLITO_BOLD));
+    // egui 0.32+ stores FontData as Arc (shared with tessellation workers).
+    fonts.font_data.insert(
+        "carlito".into(),
+        Arc::new(FontData::from_static(CARLITO_REG)),
+    );
+    fonts.font_data.insert(
+        "carlito-bold".into(),
+        Arc::new(FontData::from_static(CARLITO_BOLD)),
+    );
     // Prepend so Carlito renders everything; bundled fonts stay as
     // glyph fallback (emoji, icons) and keep serving the Monospace
     // family untouched. egui 0.29 has no weight-aware font selection
@@ -103,7 +107,9 @@ fn install_fonts(ctx: &Context) {
 }
 
 fn install_visuals(ctx: &Context) {
-    let mut style = (*ctx.style()).clone();
+    // The app pins ThemePreference::Dark (see install), so our custom
+    // style goes into the dark slot egui actually reads and renders.
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     {
         let v = &mut style.visuals;
         v.dark_mode = true;
@@ -113,7 +119,7 @@ fn install_visuals(ctx: &Context) {
         v.extreme_bg_color = INSET;
         v.faint_bg_color = INSET;
         v.window_stroke = Stroke::new(1.0_f32, CARD_STROKE);
-        v.window_rounding = Rounding::same(16.0);
+        v.window_corner_radius = CornerRadius::same(16);
         v.window_shadow = egui::Shadow::NONE;
         v.popup_shadow = egui::Shadow::NONE;
         v.selection.bg_fill = ACCENT;
@@ -124,13 +130,13 @@ fn install_visuals(ctx: &Context) {
 
         // Widgets: rounded, quiet, violet when active.
         use egui::style::WidgetVisuals as W;
-        let rounding = Rounding::same(10.0);
+        let rounding = CornerRadius::same(10);
         v.widgets.noninteractive = W {
             bg_fill: CARD,
             weak_bg_fill: CARD,
             bg_stroke: Stroke::new(1.0_f32, CARD_STROKE),
             fg_stroke: Stroke::new(1.0_f32, TEXT),
-            rounding,
+            corner_radius: rounding,
             expansion: 0.0,
         };
         v.widgets.inactive = W {
@@ -138,7 +144,7 @@ fn install_visuals(ctx: &Context) {
             weak_bg_fill: INSET,
             bg_stroke: Stroke::new(1.0_f32, CARD_STROKE),
             fg_stroke: Stroke::new(1.0_f32, TEXT),
-            rounding,
+            corner_radius: rounding,
             expansion: 0.0,
         };
         v.widgets.hovered = W {
@@ -146,7 +152,7 @@ fn install_visuals(ctx: &Context) {
             weak_bg_fill: HOVER,
             bg_stroke: Stroke::new(1.0_f32, ACCENT_DIM),
             fg_stroke: Stroke::new(1.0_f32, TEXT),
-            rounding,
+            corner_radius: rounding,
             expansion: 0.0,
         };
         v.widgets.active = W {
@@ -154,12 +160,12 @@ fn install_visuals(ctx: &Context) {
             weak_bg_fill: ACCENT_DIM,
             bg_stroke: Stroke::new(1.0_f32, ACCENT),
             fg_stroke: Stroke::new(1.0_f32, TEXT),
-            rounding,
+            corner_radius: rounding,
             expansion: 0.0,
         };
         v.widgets.open = v.widgets.hovered;
     };
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 // ---------------------------------------------------------------------
@@ -171,9 +177,9 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerRespon
     egui::Frame::default()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, CARD_STROKE))
-        .rounding(Rounding::same(14.0))
-        .inner_margin(egui::Margin::same(14.0))
-        .outer_margin(egui::Margin::symmetric(0.0, 0.0))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(14))
+        .outer_margin(egui::Margin::symmetric(0, 0))
         .show(ui, add)
 }
 
@@ -192,7 +198,7 @@ pub fn accent_button(ui: &mut Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(bold(text).color(TEXT))
             .fill(ACCENT)
-            .rounding(Rounding::same(10.0))
+            .corner_radius(CornerRadius::same(10))
             .min_size(Vec2::new(150.0, 34.0)),
     )
 }
@@ -203,7 +209,7 @@ pub fn ghost_button(ui: &mut Ui, text: &str) -> egui::Response {
         egui::Button::new(egui::RichText::new(text).color(TEXT))
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, CARD_STROKE))
-            .rounding(Rounding::same(10.0)),
+            .corner_radius(CornerRadius::same(10)),
     )
 }
 
@@ -229,7 +235,7 @@ pub fn drawer_frame() -> egui::Frame {
     egui::Frame::default()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, CARD_STROKE))
-        .inner_margin(egui::Margin::same(12.0))
+        .inner_margin(egui::Margin::same(12))
 }
 
 /// Header row of a tool drawer: bold title on the left, close «✕» on
@@ -245,7 +251,7 @@ pub fn drawer_header(ui: &mut Ui, title: &str) -> bool {
             let resp = resp.on_hover_text("Закрыть (Esc)");
             let visuals = ui.style().interact(&resp);
             if resp.hovered() {
-                ui.painter().rect_filled(rect, Rounding::same(6.0), HOVER);
+                ui.painter().rect_filled(rect, CornerRadius::same(6), HOVER);
             }
             let r = rect.shrink(7.0);
             let stroke = visuals.fg_stroke;

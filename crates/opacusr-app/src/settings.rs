@@ -57,18 +57,19 @@ pub fn settings_panel(ctx: &Context, app: &mut App) {
     if !app.show_settings {
         return;
     }
-    let screen_w = ctx.screen_rect().width();
+    let screen_w = ctx.viewport_rect().width();
     let panel = if screen_w >= 560.0 {
-        egui::SidePanel::right("settings_drawer")
+        egui::Panel::right("settings_drawer")
             .resizable(true)
-            .width_range(520.0..=820.0)
-            .default_width(640.0)
+            .size_range(520.0..=820.0)
+            .default_size(640.0)
     } else {
-        egui::SidePanel::right("settings_drawer")
-            .exact_width(screen_w)
+        egui::Panel::right("settings_drawer")
+            .exact_size(screen_w)
             .resizable(false)
     };
-    panel.frame(theme::drawer_frame()).show(ctx, |ui| {
+    let mut rui = crate::root_ui(ctx);
+    panel.frame(theme::drawer_frame()).show(&mut rui, |ui| {
         if theme::drawer_header(ui, "Настройки") {
             app.show_settings = false;
         }
@@ -80,8 +81,8 @@ pub fn settings_panel(ctx: &Context, app: &mut App) {
                 // ---- left nav (TeamViewer options list) ----
                 egui::Frame::default()
                     .fill(theme::INSET)
-                    .rounding(egui::Rounding::same(10.0))
-                    .inner_margin(egui::Margin::same(6.0))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.set_min_width(140.0);
@@ -112,7 +113,7 @@ fn nav_labels(ui: &mut Ui, app: &mut App) {
     for t in SettingsTab::ALL {
         let selected = t == app.settings_nav;
         if ui
-            .add(egui::SelectableLabel::new(
+            .add(egui::Button::selectable(
                 selected,
                 egui::RichText::new(t.title()).color(if selected {
                     theme::TEXT
@@ -333,7 +334,10 @@ fn security_tab(ui: &mut Ui, app: &mut App) {
                     ui.horizontal(|ui| {
                         ui.label(theme::dot("● включена", theme::TEAL));
                         if ui.small_button("Копировать ключ").clicked() {
-                            ui.output_mut(|o| o.copied_text = secret.clone());
+                            ui.output_mut(|o| {
+                                o.commands
+                                    .push(egui::OutputCommand::CopyText(secret.clone()));
+                            });
                             app.status_message =
                                 "Base32-ключ скопирован — добавьте его в приложение-аутентификатор."
                                     .into();
@@ -351,7 +355,10 @@ fn security_tab(ui: &mut Ui, app: &mut App) {
                     });
                 } else if ui.button("Включить 2FA…").clicked() {
                     let key = opacusr_crypto::totp::generate_secret();
-                    ui.output_mut(|o| o.copied_text = key.clone());
+                    ui.output_mut(|o| {
+                        o.commands
+                            .push(egui::OutputCommand::CopyText(key.clone()));
+                    });
                     app.config.totp_secret = Some(key.clone());
                     match app.config.save() {
                         Ok(p) => {
@@ -772,7 +779,10 @@ fn p2p_tab(ui: &mut Ui, app: &mut App) {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&peer_id).small().strong());
                         if ui.small_button("Копировать").clicked() {
-                            ui.output_mut(|o| o.copied_text = peer_id.clone());
+                            ui.output_mut(|o| {
+                                o.commands
+                                    .push(egui::OutputCommand::CopyText(peer_id.clone()));
+                            });
                             app.status_message = "PeerId скопирован.".into();
                         }
                     });
@@ -790,7 +800,10 @@ fn p2p_tab(ui: &mut Ui, app: &mut App) {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(&invite).small().weak());
                             if ui.small_button("Копировать").clicked() {
-                                ui.output_mut(|o| o.copied_text = invite.clone());
+                                ui.output_mut(|o| {
+                                    o.commands
+                                        .push(egui::OutputCommand::CopyText(invite.clone()));
+                                });
                                 app.status_message = "Адрес скопирован.".into();
                             }
                         });

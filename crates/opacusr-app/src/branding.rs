@@ -49,6 +49,6 @@ pub fn icon(ui: &mut egui::Ui, tex: &TextureHandle, size: f32) -> egui::Response
     ui.add(
         egui::Image::new(tex)
             .fit_to_exact_size(egui::Vec2::splat(size))
-            .rounding(egui::Rounding::same(6.0)),
+            .corner_radius(egui::CornerRadius::same(6)),
     )
 }
