@@ -4,13 +4,18 @@
 //! before encryption is enabled):
 //! 1. both sides exchange `Hello` (protocol version check);
 //! 2. host → viewer: `AuthChallenge { salt, nonce, kdf }`;
-//! 3. viewer → host: `AuthResponse { proof = HMAC-SHA256(psk, salt‖nonce) }`;
+//! 3. viewer → host: `AuthResponse { proof = HMAC-SHA256(psk, salt‖nonce),
+//!    optional device identity: Ed25519 pubkey + a signature over the same
+//!    challenge (proto v13) }`;
 //! 4. host → viewer: `AuthResult { ok, session_salt }`;
 //! 5. both derive the ChaCha20-Poly1305 session key via HKDF and enable the
 //!    application-level cipher in [`SecureSession`].
 
 use std::time::Duration;
 
+use opacusr_crypto::identity::{
+    fingerprint_of, identity_message, verify as identity_verify, IdentityKeypair, SIGNATURE_LEN,
+};
 use opacusr_crypto::{auth_proof, ct_eq, derive_psk, derive_session_key, random_bytes};
 use opacusr_proto::message::{AuthChallenge, AuthResponse, AuthResult, Hello, KdfParams};
 use opacusr_proto::Message;
@@ -29,12 +34,17 @@ pub struct ViewerHandshake {
 
 /// Viewer side of the handshake. `totp: Option<&str>` — the RFC 6238 code
 /// typed by the user (hosts that require a second factor verify it in
-/// addition to the password).
+/// addition to the password). `identity: Option<&IdentityKeypair>` — the
+/// viewer's device keypair: when present, the auth challenge is signed
+/// with it (`AuthResponse.identity_pub` + `identity_sig`, proto v13) so
+/// the host can bind fingerprint-based ACL rules to a proven device
+/// identity instead of the self-reported display name.
 pub async fn viewer_handshake(
     session: &mut SecureSession,
     password: &str,
     display_name: &str,
     totp: Option<&str>,
+    identity: Option<&IdentityKeypair>,
 ) -> std::result::Result<ViewerHandshake, TransportError> {
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let hello = Hello {
@@ -81,10 +91,22 @@ pub async fn viewer_handshake(
         let psk = derive_psk(password, &challenge.salt, &challenge.kdf)
             .map_err(|e| TransportError::Other(format!("kdf: {e}")))?;
         let proof = auth_proof(&psk, &challenge.salt, &challenge.nonce);
+        // Device identity: sign the same challenge material the password
+        // proof is bound to (nonce ‖ salt). A per-session nonce makes the
+        // signature unrepeatable and untransplantable.
+        let (identity_pub, identity_sig) = match identity {
+            Some(kp) => {
+                let msg = identity_message(&challenge.nonce, &challenge.salt);
+                (Some(kp.public_bytes()), Some(kp.sign(&msg).to_vec()))
+            }
+            None => (None, None),
+        };
         session
             .send_msg(&Message::AuthResponse(AuthResponse {
                 proof,
                 totp: totp.map(str::to_string),
+                identity_pub,
+                identity_sig,
             }))
             .await?;
 
@@ -119,6 +141,12 @@ pub async fn viewer_handshake(
 pub struct HostAuth {
     pub viewer_hello: Hello,
     pub session_key: [u8; 32],
+    /// Verified viewer device fingerprint (lowercase hex SHA-256 of the
+    /// Ed25519 public key) — `Some` only when `AuthResponse` carried an
+    /// identity the host successfully verified against the challenge.
+    /// Fingerprint-based ACL rules are matched against this AFTER the
+    /// handshake (the pre-handshake layer only ever sees the name).
+    pub viewer_fingerprint: Option<String>,
 }
 
 /// Host side of the handshake. `password: Option<&str>` — `None` rejects
@@ -132,13 +160,20 @@ pub struct HostAuth {
 ///
 /// `gate: Option<&AuthGate>` — shared auth-failure limiter. When set, the
 /// handshake is refused before any challenge material is sent while the
-/// gate is locked, and wrong proofs are recorded (a wrong proof is the
-/// only thing that counts — see [`crate::lockout`]).
+/// gate is locked, and wrong proofs are recorded (a wrong proof or an
+/// invalid identity signature count — see [`crate::lockout`]).
 ///
 /// `totp_secret: Option<&str>` — base32 RFC 6238 secret. When set, the
 /// viewer must present a valid code (previous/current/next window) in
 /// `AuthResponse.totp` in addition to the correct password; failures are
 /// recorded in the gate just like wrong passwords.
+///
+/// When `AuthResponse` carries a device identity (`identity_pub` +
+/// `identity_sig`, proto v13), the signature over the challenge is
+/// verified after the password/TOTP verdict; an invalid identity is an
+/// auth failure (recorded in the gate) — it means a password-knowing peer
+/// tried to claim a fingerprint it does not own. On success the derived
+/// fingerprint lands in [`HostAuth::viewer_fingerprint`].
 pub async fn host_handshake(
     session: &mut SecureSession,
     password: Option<&str>,
@@ -239,7 +274,7 @@ pub async fn host_handshake(
             .map_err(|e| TransportError::Other(format!("kdf: {e}")))?;
         let expected = auth_proof(&psk, &salt, &nonce);
 
-        let (ok, error) = if !ct_eq(&expected, &response.proof) {
+        let (mut ok, mut error) = if !ct_eq(&expected, &response.proof) {
             if let Some(gate) = gate {
                 match gate.record_failure() {
                     Some(lock) => tracing::warn!(target: "opacusr",
@@ -276,6 +311,51 @@ pub async fn host_handshake(
         } else {
             (true, None)
         };
+
+        // Device identity (proto v13): verify the challenge signature and
+        // derive the fingerprint. Only evaluated after the password
+        // verdict — a wrong password is already an auth failure, and a
+        // valid password with an INVALID identity is still an auth
+        // failure (fingerprint spoofing attempt). Half-present identity
+        // (pub without sig or vice versa) is treated the same way.
+        let mut viewer_fingerprint: Option<String> = None;
+        if ok {
+            let pair_ok = match (response.identity_pub, response.identity_sig) {
+                (Some(pub_bytes), Some(sig)) => {
+                    let msg = identity_message(&nonce, &salt);
+                    // The wire carries the signature as a Vec (serde has
+                    // no array impls past 32) — wrong length = broken
+                    // peer, treated as an invalid identity.
+                    if sig.len() == SIGNATURE_LEN {
+                        let mut sig_bytes = [0u8; SIGNATURE_LEN];
+                        sig_bytes.copy_from_slice(&sig);
+                        if identity_verify(&pub_bytes, &msg, &sig_bytes) {
+                            Some(fingerprint_of(&pub_bytes))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                (None, None) => None,
+                // Inconsistent identity fields.
+                _ => None,
+            };
+            match pair_ok {
+                Some(fp) => viewer_fingerprint = Some(fp),
+                None if response.identity_pub.is_some() => {
+                    tracing::warn!(target: "opacusr", "auth failed: invalid viewer identity signature");
+                    if let Some(gate) = gate {
+                        let _ = gate.record_failure();
+                    }
+                    ok = false;
+                    error = Some("invalid viewer identity signature".to_string());
+                }
+                None => {} // no identity offered — name-based ACL only
+            }
+        }
+
         let session_salt = random_bytes::<16>();
         session
             .send_msg(&Message::AuthResult(AuthResult {
@@ -296,6 +376,7 @@ pub async fn host_handshake(
         Ok(HostAuth {
             viewer_hello,
             session_key: *key,
+            viewer_fingerprint,
         })
     })
     .await

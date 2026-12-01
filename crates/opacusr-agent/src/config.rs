@@ -99,12 +99,24 @@ impl Permission {
     }
 }
 
-/// One ACL entry: viewers whose self-reported display name matches
-/// `peer` (case-insensitive) get `permission`.
+/// One ACL entry. Two matching modes:
+/// * `peer_fingerprint` non-empty — the rule matches a VERIFIED viewer
+///   device identity (lowercase hex SHA-256 of the Ed25519 public key,
+///   see `opacusr-crypto::identity`). The fingerprint is proven by a
+///   per-session challenge signature in the handshake, so these rules do
+///   not depend on self-reported names. They are applied AFTER the
+///   password handshake and refine the pre-handshake decision.
+/// * `peer_fingerprint` empty — legacy rule matching the viewer's
+///   self-reported display name (case-insensitive), applied before the
+///   handshake exactly as before.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AclRule {
     pub peer: String,
     pub permission: String,
+    /// Empty = a legacy name-based rule. Set = match this device
+    /// fingerprint (case-insensitive) after its signature verifies.
+    #[serde(default)]
+    pub peer_fingerprint: String,
 }
 
 /// Agent settings.
@@ -717,15 +729,70 @@ impl AgentConfig {
     /// Permission for a viewer with the given self-reported display name.
     /// Explicit `acl_rules` win over `default_permission`. Note that names
     /// are self-reported — the real gate is the session password; the ACL
-    /// is a convenience policy layer, see docs/security.md.
+    /// is a convenience policy layer, see docs/security.md. This
+    /// pre-handshake layer can only see the name; fingerprint rules
+    /// (stronger, verified identities) are applied later via
+    /// [`Self::permission_for_identity`].
     pub fn permission_for(&self, peer_name: &str) -> Permission {
         for rule in &self.acl_rules {
-            if rule.peer.trim().eq_ignore_ascii_case(peer_name.trim()) {
+            if rule.peer_fingerprint.is_empty()
+                && rule.peer.trim().eq_ignore_ascii_case(peer_name.trim())
+            {
                 return Permission::parse(&rule.permission);
             }
         }
         Permission::parse(&self.default_permission)
     }
+
+    /// Post-handshake permission layer: matches VERIFIED device
+    /// fingerprints first (a proven identity — a viewer cannot claim
+    /// another device's fingerprint without its private key), then falls
+    /// back to the name rules / default exactly like
+    /// [`Self::permission_for`]. Called after the handshake succeeded and
+    /// the challenge signature verified; `fingerprint = None` means the
+    /// viewer offered no identity (older build or opted out) and only the
+    /// name layer applies.
+    pub fn permission_for_identity(
+        &self,
+        peer_name: &str,
+        fingerprint: Option<&str>,
+    ) -> Permission {
+        permission_for_identity(
+            &self.acl_rules,
+            &self.default_permission,
+            peer_name,
+            fingerprint,
+        )
+    }
+}
+
+/// The identity-aware permission match over an explicit rule set (shared
+/// by [`AgentConfig::permission_for_identity`] and the per-session
+/// [`crate::session::SessionConfig`] copy of the policy).
+pub fn permission_for_identity(
+    acl_rules: &[AclRule],
+    default_permission: &str,
+    peer_name: &str,
+    fingerprint: Option<&str>,
+) -> Permission {
+    if let Some(fp) = fingerprint {
+        let want = fp.trim().to_ascii_lowercase();
+        for rule in acl_rules {
+            if !rule.peer_fingerprint.is_empty()
+                && rule.peer_fingerprint.trim().to_ascii_lowercase() == want
+            {
+                return Permission::parse(&rule.permission);
+            }
+        }
+    }
+    for rule in acl_rules {
+        if rule.peer_fingerprint.is_empty()
+            && rule.peer.trim().eq_ignore_ascii_case(peer_name.trim())
+        {
+            return Permission::parse(&rule.permission);
+        }
+    }
+    Permission::parse(default_permission)
 }
 
 #[cfg(test)]
@@ -754,10 +821,12 @@ mod tests {
                 AclRule {
                     peer: "alice".into(),
                     permission: "full".into(),
+                    peer_fingerprint: String::new(),
                 },
                 AclRule {
                     peer: "bob".into(),
                     permission: "deny".into(),
+                    peer_fingerprint: String::new(),
                 },
             ],
             ..Default::default()
@@ -771,6 +840,92 @@ mod tests {
     fn unknown_permission_falls_back_to_full() {
         assert_eq!(Permission::parse("nonsense"), Permission::Full);
         assert_eq!(Permission::parse("view-only"), Permission::ViewOnly);
+    }
+
+    #[test]
+    fn identity_rules_match_verified_fingerprints() {
+        let fp = "aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb";
+        let cfg = AgentConfig {
+            default_permission: "full".into(),
+            acl_rules: vec![
+                AclRule {
+                    peer: String::new(),
+                    permission: "deny".into(),
+                    peer_fingerprint: fp.into(),
+                },
+                AclRule {
+                    peer: "alice".into(),
+                    permission: "view-only".into(),
+                    peer_fingerprint: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        // The verified fingerprint hits its rule (case-insensitive).
+        assert_eq!(
+            cfg.permission_for_identity("any name", Some(&fp.to_uppercase())),
+            Permission::Deny
+        );
+        // Unknown fingerprint → falls through to the name layer.
+        assert_eq!(
+            cfg.permission_for_identity("alice", Some(&"ff".repeat(32))),
+            Permission::ViewOnly
+        );
+        assert_eq!(
+            cfg.permission_for_identity("stranger", Some(&"ff".repeat(32))),
+            Permission::Full
+        );
+        // No identity offered → name layer only, as before.
+        assert_eq!(
+            cfg.permission_for_identity("alice", None),
+            Permission::ViewOnly
+        );
+        assert_eq!(
+            cfg.permission_for_identity("stranger", None),
+            Permission::Full
+        );
+    }
+
+    #[test]
+    fn identity_rules_win_over_name_rules() {
+        let fp = "ab".repeat(32);
+        let cfg = AgentConfig {
+            default_permission: "full".into(),
+            acl_rules: vec![
+                AclRule {
+                    peer: "alice".into(),
+                    permission: "full".into(),
+                    peer_fingerprint: String::new(),
+                },
+                AclRule {
+                    peer: String::new(),
+                    permission: "view-only".into(),
+                    peer_fingerprint: fp.clone(),
+                },
+            ],
+            ..Default::default()
+        };
+        // The same name with a verified (restricted) fingerprint is
+        // narrowed by the fingerprint rule — identity beats self-report.
+        assert_eq!(
+            cfg.permission_for_identity("alice", Some(&fp)),
+            Permission::ViewOnly
+        );
+        assert_eq!(cfg.permission_for("alice"), Permission::Full);
+    }
+
+    #[test]
+    fn acl_rule_fingerprint_defaults_for_old_configs() {
+        // A config written by an older build carries no peer_fingerprint
+        // field — it must load and keep behaving as a name rule.
+        let rule: AclRule = toml::from_str("peer = 'alice'\npermission = 'deny'").unwrap();
+        assert!(rule.peer_fingerprint.is_empty());
+        let cfg = AgentConfig {
+            acl_rules: vec![rule],
+            ..Default::default()
+        };
+        assert_eq!(cfg.permission_for("alice"), Permission::Deny);
+        assert_eq!(cfg.permission_for_identity("alice", None), Permission::Deny);
     }
 
     #[test]

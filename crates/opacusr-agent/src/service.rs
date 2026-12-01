@@ -808,6 +808,8 @@ impl AgentService {
             lock_input: self.cfg.lock_input,
             privacy_mode: self.cfg.privacy_mode,
             totp_secret: self.cfg.totp_secret.clone(),
+            default_permission: self.cfg.default_permission.clone(),
+            acl_rules: self.cfg.acl_rules.clone(),
             record: self.cfg.record,
             record_dir: self.cfg.record_dir.clone(),
             print_redirect: self.cfg.print_redirect,

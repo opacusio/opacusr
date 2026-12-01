@@ -76,7 +76,7 @@ pub use signal::*;
 /// discriminants of every earlier message stay stable; the version bump
 /// keeps pre-v12 peers (who could not decode the new variants) from
 /// ever receiving them.
-pub const PROTO_VERSION: u32 = 12;
+pub const PROTO_VERSION: u32 = 13;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";

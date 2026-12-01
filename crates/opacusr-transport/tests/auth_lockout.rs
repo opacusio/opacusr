@@ -49,7 +49,7 @@ async fn attempt(
         .await
     });
     let mut vs = SecureSession::new(Box::new(TcpTransport::connect(addr).await.unwrap()), None);
-    let viewer = viewer_handshake(&mut vs, password, "gate-test-viewer", None).await;
+    let viewer = viewer_handshake(&mut vs, password, "gate-test-viewer", None, None).await;
     let host = host.await.unwrap();
     (host, viewer)
 }

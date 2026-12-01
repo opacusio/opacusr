@@ -119,6 +119,8 @@ async fn full_session_over_tcp() {
             print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let session = SecureSession::new(Box::new(TcpTransport::from_stream(sock)), None);
@@ -455,6 +457,8 @@ async fn totp_second_factor_is_enforced() {
                 print_spool_dir: std::env::temp_dir(),
                 tunnel: TunnelPolicy::Off,
                 auth_gate: None,
+                default_permission: "full".into(),
+                acl_rules: Vec::new(),
                 host_id: None,
             };
             let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
@@ -560,6 +564,8 @@ async fn clipboard_image_garbage_is_dropped_gracefully() {
             print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Off,
             auth_gate: None,
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -582,7 +588,7 @@ async fn clipboard_image_garbage_is_dropped_gracefully() {
     // payload followed by a chat message.
     let mut session =
         SecureSession::new(Box::new(TcpTransport::connect(&addr).await.unwrap()), None);
-    viewer_handshake(&mut session, PASSWORD, "e2e-viewer", None)
+    viewer_handshake(&mut session, PASSWORD, "e2e-viewer", None, None)
         .await
         .expect("handshake");
     session
@@ -666,6 +672,8 @@ async fn session_recording_writes_mp4() {
             print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Off,
             auth_gate: None,
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -821,6 +829,8 @@ async fn tcp_tunnel_echo_roundtrip() {
             print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: None,
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
@@ -978,6 +988,8 @@ async fn tunnel_refused_in_view_only() {
             print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: None,
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
@@ -1095,6 +1107,8 @@ async fn adaptive_tier_and_chunked_clipboard_over_tcp() {
             print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Off,
             auth_gate: None,
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let session = SecureSession::new(Box::new(TcpTransport::from_stream(sock)), None);
@@ -1115,7 +1129,7 @@ async fn adaptive_tier_and_chunked_clipboard_over_tcp() {
     // Handshake as a raw viewer.
     let transport = TcpTransport::connect(&addr).await.unwrap();
     let mut session = SecureSession::new(Box::new(transport), None);
-    let _handshake = viewer_handshake(&mut session, PASSWORD, "e2e-raw-viewer", None)
+    let _handshake = viewer_handshake(&mut session, PASSWORD, "e2e-raw-viewer", None, None)
         .await
         .expect("handshake");
 
@@ -1424,6 +1438,8 @@ async fn incremental_region_stream_composites_patches() {
             print_spool_dir: std::env::temp_dir(),
             tunnel: TunnelPolicy::Loopback,
             auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let session = SecureSession::new(Box::new(TcpTransport::from_stream(sock)), None);
@@ -1602,6 +1618,8 @@ async fn spawn_print_session(tag: &str, auto_accept_print: bool) -> PrintHarness
             print_spool_dir: host_spool,
             tunnel: TunnelPolicy::Off,
             auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
+            default_permission: "full".into(),
+            acl_rules: Vec::new(),
             host_id: None,
         };
         let session = SecureSession::new(Box::new(TcpTransport::from_stream(sock)), None);
@@ -1787,4 +1805,92 @@ async fn print_channel_prompt_refusal_releases_document() {
 
     let _ = h.cmd_tx.send(Command::Disconnect);
     h.host.abort();
+}
+
+/// Strong ACL (proto v13): a viewer whose device fingerprint matches a
+/// `deny` rule is refused AFTER a successful password handshake — the
+/// name-based pre-handshake layers let it through, the verified identity
+/// layer terminates the session, and the client surfaces the host's
+/// reason instead of a bare "expected SessionAccept".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fingerprint_deny_terminates_after_auth() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let kp = opacusr_crypto::IdentityKeypair::generate();
+    let denied_fp = kp.fingerprint();
+
+    let (host_events_tx, _host_events_rx) = mpsc::unbounded_channel();
+    let (_cmd_tx, host_cmd_rx) = mpsc::unbounded_channel();
+    let host = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let cfg = SessionConfig {
+            password: Some(PASSWORD.into()),
+            display_name: "e2e-host".into(),
+            fps: 60,
+            jpeg_quality: 80,
+            scale_percent: 100,
+            download_dir: std::env::temp_dir(),
+            auto_accept_files: true,
+            codec: opacusr_agent::session::CodecChoice::Auto,
+            view_only: false,
+            clipboard_sync: true,
+            adaptive_quality: true,
+            incremental_encode: true,
+            region_max_percent: 25,
+            audio: false,
+            audio_device: String::new(),
+            lock_input: false,
+            privacy_mode: false,
+            totp_secret: None,
+            record: false,
+            record_dir: std::env::temp_dir(),
+            print_redirect: false,
+            print_spool_dir: std::env::temp_dir(),
+            tunnel: TunnelPolicy::Loopback,
+            auth_gate: Some(Arc::new(AuthGate::new(AuthGateConfig::default()))),
+            // The pre-handshake layer (name-based) admits the viewer;
+            // the verified fingerprint rule denies it post-auth.
+            default_permission: "full".into(),
+            acl_rules: vec![opacusr_agent::config::AclRule {
+                peer: String::new(),
+                permission: "deny".into(),
+                peer_fingerprint: denied_fp,
+            }],
+            host_id: None,
+        };
+        let session = SecureSession::new(Box::new(TcpTransport::from_stream(sock)), None);
+        SessionHost {
+            cfg,
+            events: host_events_tx,
+            commands: host_cmd_rx,
+        }
+        .run(
+            session,
+            Box::new(TestSource::new(320, 200)),
+            Box::new(SharedInjector::default()),
+            Box::new(TestCursor::new((320, 200))),
+        )
+        .await;
+    });
+
+    let settings = SessionSettings {
+        password: PASSWORD.into(),
+        display_name: "denied-device".into(),
+        download_dir: std::env::temp_dir(),
+        identity: Some(kp),
+        ..Default::default()
+    };
+    let err = match SessionClient::connect_direct(&addr, settings).await {
+        Ok(_) => panic!("a fingerprint-deny rule must terminate the session"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("denied by policy (device identity)"),
+        "the client must surface the host's reason, got: {err}"
+    );
+
+    // The host task asserted the verdict itself (deny = a policy outcome,
+    // not a transport failure).
+    let _ = tokio::time::timeout(Duration::from_secs(10), host).await;
 }

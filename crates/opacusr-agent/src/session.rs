@@ -31,6 +31,7 @@ use opacusr_transport::secure::SecureSession;
 use opacusr_transport::TransportError;
 
 use crate::adaptive::AdaptiveQuality;
+use crate::config::Permission;
 use crate::recording::SessionRecorder;
 
 /// At least one full-frame encode per this interval, even when every tick
@@ -139,6 +140,14 @@ pub struct SessionConfig {
     /// Shared auth-failure limiter (rate limiting + lockout). One instance
     /// per accept path (signaling / LAN), shared by all its sessions.
     pub auth_gate: Option<Arc<AuthGate>>,
+    /// Strong-ACL policy carried from `AgentConfig` (proto v13): the
+    /// verified-fingerprint rules and the default permission applied
+    /// AFTER the handshake succeeds (the pre-handshake layer in the
+    /// service still matches self-reported names only).
+    pub default_permission: String,
+    /// Fingerprint/name rules matched against the proven device identity
+    /// and the self-reported name (see `AgentConfig::permission_for_identity`).
+    pub acl_rules: Vec<crate::config::AclRule>,
     /// This host's assigned 9-digit ID, sent to the viewer inside the
     /// handshake `Hello` (`None` = unknown — older behavior). The viewer
     /// uses it to verify direct-LAN dials and remember
@@ -415,6 +424,47 @@ async fn run_session(
         viewer: auth.viewer_hello.display_name.clone(),
         platform: auth.viewer_hello.platform,
     });
+
+    // Strong identity layer (proto v13): the viewer's device fingerprint
+    // was proven by the challenge signature in the handshake — it cannot
+    // be claimed without the device's private key, unlike the self-
+    // reported display name. Fingerprint ACL rules refine the pre-
+    // handshake decision made from the name alone: `deny` terminates the
+    // (already authenticated) session, `view-only` narrows it — a name
+    // rule can never widen a verified fingerprint rule.
+    let mut cfg = cfg.clone();
+    match auth.viewer_fingerprint.as_deref() {
+        Some(fp) => {
+            tracing::info!(target: "opacusr",
+                "viewer identity verified: {}… (name {:?})",
+                &fp[..16.min(fp.len())], auth.viewer_hello.display_name);
+        }
+        None => {
+            tracing::debug!(target: "opacusr", "viewer offered no device identity");
+        }
+    }
+    match crate::config::permission_for_identity(
+        &cfg.acl_rules,
+        &cfg.default_permission,
+        &auth.viewer_hello.display_name,
+        auth.viewer_fingerprint.as_deref(),
+    ) {
+        Permission::Deny => {
+            tracing::warn!(target: "opacusr", "session denied by device-identity policy");
+            let _ = session
+                .send_msg(&Message::SessionReject(message::SessionReject {
+                    reason: "denied by policy (device identity)".into(),
+                }))
+                .await;
+            return Ok("denied by identity policy".into());
+        }
+        Permission::ViewOnly if !cfg.view_only => {
+            tracing::info!(target: "opacusr",
+                "verified fingerprint rule narrows the session to view-only");
+            cfg.view_only = true;
+        }
+        _ => {}
+    }
 
     // --- capabilities ------------------------------------------------------
     let (mut cur_w, mut cur_h) = capture.size().unwrap_or((1280, 720));

@@ -141,6 +141,18 @@ pub struct AuthResponse {
     pub proof: [u8; 32],
     #[serde(default)]
     pub totp: Option<String>,
+    /// Viewer device identity: the Ed25519 public key whose holder signed
+    /// `identity_message(nonce, salt)` in `identity_sig` (proto v13).
+    /// `None` = the viewer runs an older build or opted out; the host
+    /// falls back to the name-based ACL layer only.
+    #[serde(default)]
+    pub identity_pub: Option<[u8; 32]>,
+    /// Ed25519 signature over the auth challenge (`nonce ‖ salt`),
+    /// made with the key of `identity_pub`. Present only together with
+    /// `identity_pub`; the host verifies it after the password proof.
+    /// 64 raw bytes (`Vec` — serde has no array impls past 32).
+    #[serde(default)]
+    pub identity_sig: Option<Vec<u8>>,
 }
 
 /// Host → viewer: authentication verdict + session salt for key derivation.

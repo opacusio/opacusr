@@ -25,7 +25,7 @@ Where OpacusR is heading. Items are grouped by milestone; security items from [s
 
 ## M2 — Trust & accounts
 
-- **Strong ACL identities**: per-viewer keys / device fingerprints so rules do not depend on self-reported names (today the password is the real gate, see security.md).
+- ~~**Strong ACL identities**: per-viewer keys / device fingerprints so rules do not depend on self-reported names (today the password is the real gate, see security.md)~~ **done (v0.19.0 WIP, proto v13)** — every viewer desktop build carries a persistent Ed25519 device keypair (`viewer_identity.key` next to `agent.toml`) and signs the per-session auth challenge with it; the host verifies the signature after the password verdict and matches `acl_rules[].peer_fingerprint` against the derived SHA-256 fingerprint post-handshake, where `deny` terminates the authenticated session and `view-only` forces the mode — a name rule can never widen a proven identity's rule, and a wrong identity signature is an auth failure fed into the lockout limiter. Name rules keep deciding pre-handshake as the fallback layer (viewers without an identity, mobile embeds).
 - ~~**Agent-side** auth rate limiting & lockout~~ **done (v0.4.0)** — per-path sliding-window counter with escalating lockout (security.md §8.3). Optional TOFU/pinned host fingerprints in the viewer remains.
 - ~~**Automatic per-session TURN credential fetch** in clients~~ **done (v0.4.0)** — both sides fetch `GET /turn` at session setup and cache by TTL; server-side minting shipped earlier.
 - ~~**Windows service**~~ **done** — `opacusr-agent service

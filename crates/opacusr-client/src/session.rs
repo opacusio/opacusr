@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use opacusr_capture::Frame;
 use opacusr_codec::{make_decoder, make_pair, CodecError, VideoDecoder};
+use opacusr_crypto::IdentityKeypair;
 use opacusr_input::clipboard::{
     hash_clip, ChunkAssembler, ChunkKind, ChunkPayload, ClipContent, ClipboardHandle,
     CLIPBOARD_CHUNK_SIZE, CLIPBOARD_IMAGE_MAX_PNG_BYTES,
@@ -338,6 +339,14 @@ pub struct SessionSettings {
     /// CUPS `lp` / the Windows print verb (see [`crate::print`]); tests
     /// inject a recorder instead of touching paper.
     pub print_dispatch: Option<crate::print::PrintDispatch>,
+    /// Viewer device identity (proto v13, strong ACL): the persistent
+    /// Ed25519 keypair this device signs the auth challenge with. The
+    /// host derives an ACL fingerprint from it — rules that match a
+    /// verified device instead of the self-reported name. `None` = no
+    /// identity offered (only the name-based ACL layer applies).
+    /// Desktop app loads/creates one in its settings dir (`viewer_identity.key`);
+    /// mobile embeds may pass a key from their own storage.
+    pub identity: Option<IdentityKeypair>,
 }
 
 impl Default for SessionSettings {
@@ -362,6 +371,7 @@ impl Default for SessionSettings {
                 ])],
             },
             print_dispatch: None,
+            identity: None,
         }
     }
 }
@@ -806,10 +816,20 @@ impl SessionClient {
             &settings.password,
             &settings.display_name,
             settings.totp.as_deref(),
+            settings.identity.as_ref(),
         )
         .await?;
         let accept = match session.recv_msg().await? {
             Message::SessionAccept(a) => a,
+            Message::SessionReject(r) => {
+                // AuthResult already said ok — a post-auth policy layer
+                // (device-identity ACL) terminated the session; show the
+                // host's reason instead of a bare enum dump.
+                return Err(TransportError::Other(format!(
+                    "host rejected the session: {}",
+                    r.reason
+                )));
+            }
             other => {
                 return Err(TransportError::Other(format!(
                     "expected SessionAccept, got {other:?}"

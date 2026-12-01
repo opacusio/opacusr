@@ -14,7 +14,10 @@
 //!    sealed with a strictly monotonic counter as the nonce — this gives
 //!    replay protection for free.
 
+pub mod identity;
 pub mod totp;
+
+pub use identity::IdentityKeypair;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};

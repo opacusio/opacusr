@@ -4,6 +4,8 @@
 use egui::{Context, TextureHandle};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use std::sync::OnceLock;
+
 use opacusr_agent::config::AgentConfig;
 use opacusr_agent::service::{AgentEvent, AgentService, SessionDecision};
 use opacusr_agent::session::HostCommand;
@@ -11,6 +13,7 @@ use opacusr_client::addressbook::{now_secs, AddressBook, HistoryEntry, Outcome};
 use opacusr_client::session::{
     ClientEvent, Command, SessionClient, SessionSettings, TransportChoice,
 };
+use opacusr_crypto::IdentityKeypair;
 use opacusr_proto::message::CodecId;
 use opacusr_proto::PeerId;
 use opacusr_transport::TransportError;
@@ -756,6 +759,9 @@ impl App {
                 Some(t.to_string())
             }
         };
+        // Device identity for the strong ACL layer (proto v13): signed
+        // over the auth challenge, verified by the host after the proof.
+        let identity = device_identity();
         let make_settings =
             move |turn: Option<opacusr_transport::turn::TurnCredentials>| -> SessionSettings {
                 #[cfg(not(target_os = "ios"))]
@@ -792,6 +798,10 @@ impl App {
                     #[cfg(not(target_os = "ios"))]
                     webrtc,
                     print_dispatch: None,
+                    // The closure is invoked more than once (the connect
+                    // ladder retries per endpoint); the keypair is cheap
+                    // to clone (32-byte seed).
+                    identity: identity.clone(),
                 }
             };
 
@@ -1930,6 +1940,58 @@ pub(crate) fn tool_button(ui: &mut egui::Ui, label: &str, open: bool) -> egui::R
         egui::RichText::new(label)
     };
     ui.button(text)
+}
+
+/// The viewer device identity (proto v13, strong ACL): a persistent
+/// Ed25519 keypair in `<config_root>/opacusr/viewer_identity.key` (raw
+/// 32-byte seed, `0600` on unix) — the same directory `agent.toml` lives
+/// in, so it follows `OPACUSR_CONFIG_DIR` on Android/embedded setups.
+/// Created on first use, cached for the process. The host binds
+/// fingerprint ACL rules to it; losing the file means a NEW identity —
+/// name rules keep applying, fingerprint rules must be re-added with the
+/// new fingerprint (it is logged on the host for every session).
+fn load_or_create_device_identity() -> Option<IdentityKeypair> {
+    let path = opacusr_agent::config::config_root()
+        .join("opacusr")
+        .join("viewer_identity.key");
+    let seed: [u8; 32] = match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() == 32 => {
+            let mut s = [0u8; 32];
+            s.copy_from_slice(&bytes);
+            s
+        }
+        Ok(bytes) => {
+            tracing::warn!(target: "opacusr",
+                "{}: expected 32 bytes, got {} — creating a new identity",
+                path.display(), bytes.len());
+            IdentityKeypair::generate().to_seed()
+        }
+        Err(_) => IdentityKeypair::generate().to_seed(),
+    };
+    let kp = IdentityKeypair::from_seed(&seed);
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, kp.to_seed())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write() {
+        tracing::warn!(target: "opacusr",
+            "viewer identity key not persisted ({}): {e}", path.display());
+    }
+    tracing::info!(target: "opacusr", "viewer identity fingerprint: {}", kp.fingerprint());
+    Some(kp)
+}
+
+fn device_identity() -> Option<IdentityKeypair> {
+    static CACHED: OnceLock<Option<IdentityKeypair>> = OnceLock::new();
+    CACHED.get_or_init(load_or_create_device_identity).clone()
 }
 
 /// Human-facing text for a failed viewer attempt, shown on the connect
