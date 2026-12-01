@@ -84,6 +84,19 @@ enum Cmd {
         #[arg(long)]
         server: Option<String>,
     },
+    /// Zero-infra meeting session (no signaling server at all):
+    /// paste the viewer's connect code, send the printed answer code
+    /// back (docs/serverless.md §3C). The session still authenticates
+    /// with the password.
+    Meet {
+        /// Stream a synthetic test pattern instead of the real screen
+        /// (useful in VMs/CI).
+        #[arg(long)]
+        demo: bool,
+        /// Windows capture backend: auto | gdi | dxgi (overrides config).
+        #[arg(long)]
+        capture: Option<String>,
+    },
     /// Print the effective config location and summary.
     Config,
     /// Download and install the latest release binary for this platform
@@ -212,6 +225,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Passwd { file } => passwd(file),
         Cmd::PasswdClear => passwd_clear(),
         Cmd::Id { server } => id(server).await,
+        Cmd::Meet { demo, capture } => meet_cmd(demo, capture).await,
         Cmd::Config => config_info(),
         Cmd::Update { yes } => update_cmd(yes),
         Cmd::Service { action } => match action {
@@ -562,6 +576,82 @@ async fn register_once(cfg: &AgentConfig, url: &str) -> anyhow::Result<opacusr_p
         opacusr_proto::signal::SignalMessage::Error { message } => anyhow::bail!(message),
         other => anyhow::bail!("unexpected reply: {other:?}"),
     }
+}
+
+/// Meeting-code session (zero-infra Phase 4): interactive console flow
+/// around [`opacusr_agent::service::run_meeting`] — read the viewer's
+/// offer code, print the answer code to carry back, then log the
+/// session until it ends. Not built for iOS (no WebRTC there).
+#[cfg(not(target_os = "ios"))]
+async fn meet_cmd(demo: bool, capture: Option<String>) -> anyhow::Result<()> {
+    let mut cfg = AgentConfig::load();
+    if let Some(c) = capture {
+        cfg.capture = c;
+    }
+    // The session still authenticates: reuse the stored unattended
+    // password when present, else collect one interactively — the
+    // operator hands it to the viewer together with the codes.
+    if cfg.effective_password().is_none() {
+        let p1 = rpassword::prompt_password(
+            "Session password (hand it to the viewer with the codes): ",
+        )?;
+        let p2 = rpassword::prompt_password("Repeat password: ")?;
+        if p1 != p2 {
+            anyhow::bail!("passwords do not match");
+        }
+        if p1.len() < 4 {
+            anyhow::bail!("password too short (min 4 chars)");
+        }
+        cfg.password = Some(p1);
+    }
+    eprintln!("Meeting-code mode: no signaling server, no tunnel, no DNS.");
+    eprintln!("Paste the viewer's connect code (the long base64 line), then press Enter:");
+    let mut offer = String::new();
+    std::io::stdin().read_line(&mut offer)?;
+    if offer.trim().is_empty() {
+        anyhow::bail!("no offer code pasted");
+    }
+
+    let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // The answer code arrives on its channel the moment the host side
+    // accepted the offer — print it prominently for the trip back.
+    let printer = tokio::spawn(async move {
+        while let Some(code) = answer_rx.recv().await {
+            println!();
+            println!("Send this ANSWER code back to the viewer:");
+            println!();
+            println!("{code}");
+            println!();
+        }
+    });
+
+    // Console event log (the subset meeting mode produces).
+    let log = tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                AgentEvent::SessionStarted { .. } => eprintln!("▶ session started"),
+                AgentEvent::SessionEnded { reason } => eprintln!("■ session ended: {reason}"),
+                AgentEvent::Notice(text) => eprintln!("· {text}"),
+                _ => {}
+            }
+        }
+    });
+
+    let meet = opacusr_agent::service::run_meeting(cfg, demo, offer.trim(), answer_tx, ev_tx);
+    tokio::select! {
+        r = meet => {
+            printer.abort();
+            log.abort();
+            r?;
+        }
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\nshutting down…");
+            anyhow::bail!("cancelled");
+        }
+    }
+    Ok(())
 }
 
 /// Download and install the latest release binary (self-update).

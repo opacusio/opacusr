@@ -15,6 +15,7 @@ pub mod auth;
 pub mod chunk;
 pub mod ft;
 pub mod lockout;
+pub mod meeting;
 pub mod print;
 pub mod proxy;
 pub mod relay;
@@ -65,6 +66,10 @@ pub enum TransportError {
     WebRtc(String),
     #[error("signaling error: {0}")]
     Signaling(String),
+    /// Meeting-code envelope problems (zero-infra Phase 4): not a code,
+    /// wrong kind, corrupt checksum, truncated paste.
+    #[error("meeting code error: {0}")]
+    Meeting(String),
     #[error("{0}")]
     Other(String),
 }

@@ -17,20 +17,25 @@ use tokio::sync::mpsc;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
-use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::candidate::CandidateType;
 use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::stats::{ICECandidateStats, StatsReportType};
 
 use opacusr_proto::Channel;
 
 use crate::chunk::{Chunker, Reassembler};
 use crate::{Result, Transport, TransportError};
+
+// Types downstream crates hold between connection phases. The meeting
+// code flow (zero-infra Phase 4) keeps the viewer's offer-side peer
+// connection + channels alive while the answer code travels by hand —
+// opacusr-client stores them without a direct webrtc dependency.
+pub use webrtc::data_channel::RTCDataChannel;
+pub use webrtc::peer_connection::RTCPeerConnection;
 
 /// One STUN/TURN server entry.
 #[derive(Debug, Clone, Default)]
@@ -350,8 +355,22 @@ impl AnswerPending {
 
     /// Collect the incoming data channels, wait for the connection to
     /// establish, and return the ready transport.
-    pub async fn finish(mut self) -> Result<WebRtcTransport> {
-        let deadline = Instant::now() + CHANNELS_TIMEOUT;
+    pub async fn finish(self) -> Result<WebRtcTransport> {
+        self.finish_within(CHANNELS_TIMEOUT).await
+    }
+
+    /// [`Self::finish`] with a caller-chosen deadline for the channel-
+    /// collection phase. Meeting codes (zero-infra Phase 4) NEED this:
+    /// the host calls it IMMEDIATELY after [`Self::accept_offer`] — the
+    /// data-channel announcement pumps must attach no matter how late
+    /// the hand-carried answer reaches the viewer. Polling for the
+    /// connection first and calling [`Self::finish`] afterwards would
+    /// attach the pumps minutes late — the offerer sends its first
+    /// handshake frame the moment ITS side comes up, and a frame that
+    /// lands before the pumps is silently dropped (the data-channel
+    /// message callbacks replay nothing).
+    pub async fn finish_within(mut self, channels: Duration) -> Result<WebRtcTransport> {
+        let deadline = Instant::now() + channels;
         while self.control.is_none() || self.media.is_none() {
             let timeout = deadline.saturating_duration_since(Instant::now());
             if timeout.is_zero() {

@@ -33,7 +33,8 @@ use opacusr_transport::tcp::TcpTransport;
 // (`TransportChoice::Auto` degrades) or LAN-direct TCP.
 #[cfg(not(target_os = "ios"))]
 use opacusr_transport::webrtc::{
-    accept_answer, create_channels, make_offer, new_peer_connection, WebRtcConfig, WebRtcTransport,
+    accept_answer, create_channels, make_offer, new_peer_connection, RTCDataChannel,
+    RTCPeerConnection, WebRtcConfig, WebRtcTransport,
 };
 use opacusr_transport::TransportError;
 
@@ -2057,6 +2058,81 @@ fn relay_host(server_url: &str) -> Result<String, TransportError> {
         .ok_or_else(|| TransportError::Signaling(format!("bad url {server_url}")))?;
     let host_port = rest.split('/').next().unwrap_or(rest);
     Ok(host_port.split(':').next().unwrap_or(host_port).to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Meeting codes (zero-infra networking Phase 4, docs/serverless.md §3C)
+// ---------------------------------------------------------------------------
+
+/// The viewer's half-finished meeting-code connection: the offer-side
+/// peer connection + data channels stay alive between the two paste
+/// steps — the offer code is created first and shown, the host's
+/// answer code arrives later, carried by hand. Drop the value to abort
+/// (the peer connection closes with it). iOS has no WebRTC stack — the
+/// type and both phase functions are not compiled there.
+#[cfg(not(target_os = "ios"))]
+pub struct MeetingOffer {
+    pc: Arc<RTCPeerConnection>,
+    control: Arc<RTCDataChannel>,
+    media: Arc<RTCDataChannel>,
+    code: String,
+}
+
+#[cfg(not(target_os = "ios"))]
+impl SessionClient {
+    /// Meeting codes, phase 1. The viewer is the offerer — the same
+    /// role every other path gives it (`webrtc_via` builds this exact
+    /// sequence through the signaling server; here the offer leaves as
+    /// a paste code instead): build the peer connection, open the two
+    /// data channels, gather ICE and render the code to hand to the
+    /// host operator, who feeds it to `opacusr-agent meet`.
+    pub async fn create_meeting_offer(
+        settings: &SessionSettings,
+    ) -> Result<MeetingOffer, TransportError> {
+        let pc = new_peer_connection(&settings.webrtc).await?;
+        let (control, media) = create_channels(&pc).await?;
+        let offer = make_offer(&pc).await?;
+        let code = opacusr_transport::meeting::encode_meeting_code(
+            opacusr_transport::meeting::MeetingKind::Offer,
+            &offer,
+        );
+        Ok(MeetingOffer {
+            pc,
+            control,
+            media,
+            code,
+        })
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+impl MeetingOffer {
+    /// The paste code to carry to the host (a few KB of URL-safe
+    /// base64; messengers may wrap it — decode tolerates whitespace).
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Meeting codes, phase 2: apply the host's answer code and run the
+    /// standard password handshake over the resulting WebRTC transport.
+    /// Being called is the moment the answer arrived, so the transport
+    /// ICE deadline starts HERE — both sides already hold each other's
+    /// candidates (they rode inside the two codes), the checks finish
+    /// in seconds even across NATs.
+    pub async fn complete(
+        self,
+        answer_code: &str,
+        settings: SessionSettings,
+    ) -> Result<(SessionClient, mpsc::UnboundedReceiver<ClientEvent>), TransportError> {
+        let answer = opacusr_transport::meeting::decode_meeting_code(
+            answer_code,
+            opacusr_transport::meeting::MeetingKind::Answer,
+        )?;
+        accept_answer(&self.pc, &answer).await?;
+        let transport = WebRtcTransport::from_offerer(self.pc, self.control, self.media).await?;
+        SessionClient::finish_handshake(SecureSession::new(Box::new(transport), None), settings)
+            .await
+    }
 }
 
 pub fn now_ms() -> u64 {

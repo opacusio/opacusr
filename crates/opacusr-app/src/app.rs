@@ -266,6 +266,52 @@ pub struct HostHandle {
     pub session_active: bool,
 }
 
+/// Viewer-side meeting-code connect state (zero-infra networking
+/// Phase 4, docs/serverless.md §3C): the two paste phases between
+/// «create the offer» and «the session is up». `None` = the panel is
+/// idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeetingStage {
+    /// The offer is being built (peer connection + ICE gathering).
+    Generating,
+    /// The offer code is on screen; waiting for the host's answer code.
+    Answering,
+    /// The answer was submitted; the handshake is running.
+    Connecting,
+}
+
+/// One event from the meeting connect task into the UI thread.
+enum MeetingEvent {
+    /// The offer code is ready — the answer-code sender rides along so
+    /// the panel can feed the host's answer back into the SAME task
+    /// (which owns the live peer connection).
+    Offer {
+        code: String,
+        answer_tx: UnboundedSender<String>,
+    },
+    /// The handshake finished — the session view takes over (boxed:
+    /// `SessionHandle` is huge next to the other variants and the
+    /// channel moves must stay cheap — clippy's large-variant lint).
+    Established(Box<SessionHandle>),
+    /// Something failed before the session came up; the message is
+    /// user-facing.
+    Failed(String),
+}
+
+/// The data behind the answering stage of the meeting panel: the offer
+/// code on display and the answer input + its sender. Kept separate
+/// from the Copy `MeetingStage` so the panel borrows stay flat.
+pub(crate) struct MeetingDetail {
+    /// The paste code to hand to the host operator (a few KB of
+    /// URL-safe base64 carrying the offer SDP + CRC).
+    pub offer_code: String,
+    /// The host's answer code being typed/pasted back in.
+    pub answer_input: String,
+    /// Feeds the host's answer into the connect task (which owns the
+    /// live peer connection between the two pastes).
+    pub answer_tx: UnboundedSender<String>,
+}
+
 pub struct App {
     ctx: Context,
     pub(crate) rt: crate::Runtime,
@@ -281,6 +327,11 @@ pub struct App {
     pub scale: f32,
 
     session: Option<SessionHandle>,
+    /// Meeting-code connect (zero-infra L4): UI-visible stage + the
+    /// event stream from the connect task.
+    pub(crate) meeting: Option<MeetingStage>,
+    pub(crate) meeting_detail: Option<MeetingDetail>,
+    meeting_events: Option<UnboundedReceiver<MeetingEvent>>,
     pub(crate) host: Option<HostHandle>,
     host_shutdown: Option<tokio::sync::watch::Sender<bool>>,
     host_consent_rx: Option<
@@ -461,6 +512,9 @@ impl App {
             quality: config.jpeg_quality as f32,
             scale: config.scale_percent as f32,
             session: None,
+            meeting: None,
+            meeting_detail: None,
+            meeting_events: None,
             host: None,
             host_shutdown: None,
             host_consent_rx: None,
@@ -1059,6 +1113,140 @@ impl App {
         crate::android_sysui::set_landscape(true);
     }
 
+    // ------------------------------------------------------------------
+    // Meeting codes (zero-infra Phase 4, docs/serverless.md §3C)
+    // ------------------------------------------------------------------
+
+    /// «Создать код подключения»: the meeting-code offer, phase 1. The
+    /// panel drives the two paste steps; the connect task owns the live
+    /// peer connection between them.
+    pub(crate) fn meeting_clicked(&mut self) {
+        // Same gate as the CTA: no password — no session (the meeting
+        // handshake authenticates with it just like every other path).
+        if self.password_input.is_empty() {
+            self.status_message =
+                "Введите пароль компьютера — без него подключение невозможно".into();
+            self.status_is_error = true;
+            self.focus_password = true;
+            return;
+        }
+        let settings = self.meeting_settings();
+        let (meet_tx, meet_rx) = tokio::sync::mpsc::unbounded_channel::<MeetingEvent>();
+        let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ui_events_tx, ui_events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            match SessionClient::create_meeting_offer(&settings).await {
+                Ok(offer) => {
+                    let _ = meet_tx.send(MeetingEvent::Offer {
+                        code: offer.code().to_string(),
+                        answer_tx,
+                    });
+                    // Cancel = the UI dropped its meeting state, the
+                    // answer channel closes, this task exits and the
+                    // offer's peer connection dies with it.
+                    if let Some(answer) = answer_rx.recv().await {
+                        match offer.complete(&answer, settings).await {
+                            Ok((client, mut events)) => {
+                                ctx.request_repaint();
+                                let run_task = tokio::spawn(client.run(cmd_rx));
+                                // The session handle must exist before
+                                // the first forwarded event arrives.
+                                let _ = meet_tx.send(MeetingEvent::Established(
+                                    Box::new(SessionHandle::new(cmd_tx, ui_events_rx)),
+                                ));
+                                forward_events(&mut events, &ui_events_tx).await;
+                                let _ = run_task.await;
+                            }
+                            Err(e) => {
+                                let _ = meet_tx.send(MeetingEvent::Failed(format!(
+                                    "Подключение по коду не удалось: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = meet_tx.send(MeetingEvent::Failed(format!(
+                        "Не удалось создать код подключения: {e}"
+                    )));
+                }
+            }
+        });
+        self.meeting = Some(MeetingStage::Generating);
+        self.meeting_detail = None;
+        self.meeting_events = Some(meet_rx);
+        self.status_message = "Создаю код подключения…".into();
+        self.status_is_error = false;
+    }
+
+    /// «Подключить» in the meeting panel: feed the pasted answer code
+    /// into the connect task and switch to the connecting stage.
+    pub(crate) fn meeting_submit(&mut self) {
+        let Some(detail) = self.meeting_detail.as_mut() else {
+            return;
+        };
+        let code = detail.answer_input.trim().to_string();
+        if code.is_empty() {
+            self.status_message = "Вставьте код ответа хоста".into();
+            self.status_is_error = true;
+            return;
+        }
+        let _ = detail.answer_tx.send(code);
+        // The sender is consumed by the send: the detail (offer code +
+        // input) is no longer needed.
+        self.meeting = Some(MeetingStage::Connecting);
+        self.meeting_detail = None;
+        self.status_message = "Подключаюсь по коду встречи…".into();
+        self.status_is_error = false;
+    }
+
+    /// «Отмена» in the meeting panel: drop the stage and the detail —
+    /// closing the answer channel also ends the connect task.
+    pub(crate) fn meeting_cancel(&mut self) {
+        self.meeting = None;
+        self.meeting_detail = None;
+        self.meeting_events = None;
+        self.status_message = "Подключение по коду встречи отменено".into();
+        self.status_is_error = false;
+    }
+
+    /// SessionSettings for the meeting-code connect: everything the CTA
+    /// path configures except TURN (no signaling endpoint exists here
+    /// to mint credentials) and the proxy (a signaling/relay-only
+    /// concern — WebRTC rides ICE directly).
+    fn meeting_settings(&self) -> SessionSettings {
+        #[cfg(not(target_os = "ios"))]
+        let webrtc = opacusr_transport::webrtc::WebRtcConfig {
+            ice_servers: self
+                .config
+                .ice_urls
+                .iter()
+                .map(|u| opacusr_transport::webrtc::IceServerConfig::stun(&[u.as_str()]))
+                .collect(),
+        };
+        SessionSettings {
+            password: self.password_input.clone(),
+            display_name: self.display_name.clone(),
+            download_dir: self.config.download_dir.clone(),
+            auto_accept_files: true,
+            // A print job is a physical side effect (paper): the
+            // desktop viewer always prompts.
+            auto_accept_print: false,
+            clipboard_sync: self.config.clipboard_sync,
+            totp: {
+                let t = self.totp_input.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            },
+            proxy: None,
+            #[cfg(not(target_os = "ios"))]
+            webrtc,
+            print_dispatch: None,
+            identity: device_identity(),
+        }
+    }
+
     /// «Reconnect» from the history: a tap on a history row prefills
     /// the connect card with the stored target, restores the password
     /// saved after the last successful session to it (see
@@ -1391,6 +1579,46 @@ impl eframe::App for App {
                         h.commands = Some(commands);
                         h.session_active = true;
                     }
+                }
+            }
+        }
+
+        // ---- poll meeting-code connect events (into a buffer, then apply) ----
+        let mut meet_evs = Vec::new();
+        if let Some(rx) = self.meeting_events.as_mut() {
+            crate::TryPoll::poll_all(rx, |ev| meet_evs.push(ev));
+        }
+        for ev in meet_evs {
+            match ev {
+                MeetingEvent::Offer { code, answer_tx } => {
+                    self.meeting = Some(MeetingStage::Answering);
+                    self.meeting_detail = Some(MeetingDetail {
+                        offer_code: code,
+                        answer_input: String::new(),
+                        answer_tx,
+                    });
+                    self.status_message = "Код подключения готов — отправьте его хосту".into();
+                    self.status_is_error = false;
+                }
+                MeetingEvent::Established(handle) => {
+                    self.meeting = None;
+                    self.meeting_detail = None;
+                    self.meeting_events = None;
+                    // The session view opens; the Connected event (and
+                    // the picture) arrive through the handle's channel.
+                    self.session = Some(*handle);
+                    self.cur_hist_ts = None;
+                    self.cur_connected_at = None;
+                    // Same rotation hold as every other connect (see
+                    // connect_clicked).
+                    crate::android_sysui::set_landscape(true);
+                }
+                MeetingEvent::Failed(msg) => {
+                    self.meeting = None;
+                    self.meeting_detail = None;
+                    self.meeting_events = None;
+                    self.status_message = msg;
+                    self.status_is_error = true;
                 }
             }
         }

@@ -17,7 +17,7 @@ use egui::{Color32, Ui};
 
 use opacusr_client::addressbook::{fmt_duration, fmt_ts, Outcome};
 
-use crate::app::App;
+use crate::app::{App, MeetingStage};
 use crate::theme;
 
 /// Below this available width the connect card and the history stack
@@ -167,6 +167,17 @@ fn connect_card(ui: &mut Ui, app: &mut App) {
             );
         });
 
+        ui.add_space(6.0);
+        // Zero-infra fallback (Phase 4): a session when no signaling
+        // endpoint is reachable at all — offer/answer codes carried by
+        // hand. Same on-demand pattern as the 2FA row.
+        egui::CollapsingHeader::new(
+            egui::RichText::new("Без сервера: код встречи (если ID не работает)")
+                .color(theme::MUTED),
+        )
+        .default_open(false)
+        .show(ui, |ui| meeting_panel(ui, app));
+
         ui.add_space(4.0);
         // Status under the fields, left-aligned — it belongs to them.
         // Errors are gold, not muted gray: on a phone a weak small line
@@ -195,6 +206,124 @@ fn own_id_card(ui: &mut Ui, app: &mut App) {
         ui.set_min_width(ui.available_width());
         own_machine_strip(ui, app);
     });
+}
+
+/// What the meeting panel wants to do to the app AFTER its borrows end.
+enum MeetingAction {
+    None,
+    Cancel,
+    Submit,
+}
+
+/// The meeting-code (zero-infra L4) panel inside the connect card:
+/// generate the offer code → the user carries it to the host
+/// (`opacusr-agent meet`) → the host's answer code comes back and
+/// completes the connection. The password field above is shared — the
+/// meeting handshake authenticates with it like every other path.
+fn meeting_panel(ui: &mut Ui, app: &mut App) {
+    if app.meeting.is_none() {
+        if ui.button("Создать код подключения…").clicked() {
+            app.meeting_clicked();
+        }
+        ui.label(
+            egui::RichText::new(
+                "Ручной режим совсем без сервера: код подключения уходит хосту любым способом, хост возвращает код ответа. Пароль — тот же, что в поле выше.",
+            )
+            .weak()
+            .small(),
+        );
+        return;
+    }
+
+    let mut action = MeetingAction::None;
+    match app.meeting {
+        Some(MeetingStage::Generating) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Собираю ICE-кандидаты, создаю код…");
+            });
+            if ui.small_button("Отмена").clicked() {
+                action = MeetingAction::Cancel;
+            }
+        }
+        Some(MeetingStage::Answering) => {
+            let Some(detail) = app.meeting_detail.as_mut() else {
+                return;
+            };
+            ui.label(
+                egui::RichText::new("1. Отправьте этот код хосту (в `opacusr-agent meet`):")
+                    .weak()
+                    .small(),
+            );
+            // The code is a few KB of base64 — selectable, wrapped,
+            // scrolled. A read-only multiline view lets the user select
+            // + Ctrl-C without a separate copy button racing the
+            // keyboard on a phone; the chip below is the one-tap path.
+            egui::ScrollArea::vertical()
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut detail.offer_code.as_str())
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(4),
+                    );
+                });
+            if ui
+                .button("Скопировать код")
+                .on_hover_text("Код целиком — в буфер обмена")
+                .clicked()
+            {
+                ui.output_mut(|o| {
+                    o.commands
+                        .push(egui::OutputCommand::CopyText(detail.offer_code.clone()));
+                });
+                app.status_message = "Код подключения скопирован.".into();
+                app.status_is_error = false;
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("2. Вставьте код ответа хоста:")
+                    .weak()
+                    .small(),
+            );
+            let ans = ui.add_sized(
+                [ui.available_width(), 30.0],
+                egui::TextEdit::singleline(&mut detail.answer_input)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("длинная строка ответа от хоста"),
+            );
+            ui.add_space(6.0);
+            let submit = ui
+                .add_sized(
+                    [ui.available_width(), 32.0],
+                    egui::Button::new(theme::bold("Подключить")).fill(theme::ACCENT),
+                )
+                .clicked();
+            if ui.small_button("Отмена").clicked() {
+                action = MeetingAction::Cancel;
+            }
+            let enter = ans.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if submit || enter {
+                action = MeetingAction::Submit;
+            }
+        }
+        Some(MeetingStage::Connecting) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Подключаюсь — хост должен вставить код ответа у себя…");
+            });
+            if ui.small_button("Отмена").clicked() {
+                action = MeetingAction::Cancel;
+            }
+        }
+        None => unreachable!("checked above"),
+    }
+    match action {
+        MeetingAction::Cancel => app.meeting_cancel(),
+        MeetingAction::Submit => app.meeting_submit(),
+        MeetingAction::None => {}
+    }
 }
 
 /// «Этот компьютер»: own ID (click to copy), the agent/service status

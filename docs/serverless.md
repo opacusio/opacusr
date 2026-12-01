@@ -1,10 +1,10 @@
 # Zero-infra networking: connecting without renting servers
 
 How to use OpacusR without paying for a VPS, and how the clients should
-automatically pick the first working path. Status: **phases 1–2 shipped** —
-multi-endpoint fan-out, the embedded signaling server in the agent and the
-viewer-side endpoint ladder are implemented; phases 3–4 are tracked in
-[roadmap.md](roadmap.md). Everything described here builds on
+automatically pick the first working path. Status: **phases 1–4 shipped** —
+multi-endpoint fan-out, the embedded signaling server in the agent, the
+viewer-side endpoint ladder, mDNS discovery and the manual meeting-code
+fallback are implemented; everything described here builds on
 pieces that already ship (LAN mode, WebRTC ICE, the TCP relay fallback,
 `GET /turn`); the new work is glue, not new transports.
 
@@ -45,6 +45,10 @@ dialing progress («путь i/N: …»).
 
 ¹ Free options, see §4: coturn on the agent's own router (port-forwarding)
 or free-tier managed TURN (verify current quotas before relying on them).
+
+The table lists the automatic ladder. Below it sits the manual L4 rung —
+meeting codes (§3C) — for the case where NO signaling endpoint is
+reachable at all; the human picks it, the ladder does not probe it.
 
 Auto-switch rules:
 
@@ -87,14 +91,37 @@ embedded signaling runs on the tailnet address for the full ID-based flow.
 No ports are opened anywhere; the tunnel is WireGuard. This is the most
 robust option for one person's machines and needs no router changes.
 
-### C. Manual signaling (fully serverless fallback)
+### C. Manual signaling — meeting codes (fully serverless fallback, shipped)
 
-The ultimate no-infra mode, phase 4: the agent renders its WebRTC offer as
-a short base64 code; the viewer pastes it, answers with its own code back.
-No registry, no tunnel, no DNS — "meeting code" style. Clunkier UX, but it
-always works from a clean machine and is the reference implementation that
-keeps `SignalingClient` swappable behind a trait (already true — the app
-talks to sessions, not to the registry).
+The ultimate no-infra mode, phase 4: no registry, no tunnel, no DNS —
+the offer/answer SDPs travel as paste codes carried by hand (messenger,
+voice call, photo of the screen). The viewer stays the offerer — the
+same role every other path gives it:
+
+1. **Viewer** — the connect card's «Без сервера: код встречи» panel
+   (a password is still required — the meeting session authenticates
+   with it like every other path) builds the WebRTC offer and shows the
+   connect code: `OPCR…`, a few KB of URL-safe base64 (envelope:
+   magic + format version + kind + CRC-32 + the SDP JSON; whitespace
+   and padding survive a messy copy).
+2. **Host** — `opacusr-agent meet` (set/confirm the session password
+   when prompted, paste the code): the host answers the offer and
+   prints the ANSWER code to carry back. The console then serves the
+   session exactly like every other accepted one (same password gate,
+   ACL layers, capture).
+3. **Viewer** — paste the answer code into the panel → connected.
+
+The host waits up to 10 minutes for the hand-carried answer (the
+announced data-channel pumps attach immediately — the viewer's first
+handshake frame must never land before them); the password handshake
+still authenticates both sides once the transport is up. ICE runs
+STUN-only (`ice_urls` config): minted TURN credentials come from a
+signaling endpoint's `GET /turn`, which this flow deliberately skips —
+symmetric×symmetric NAT pairs need §4's TURN options or the tunnel
+approaches above. Exchange the codes (and the password) over a channel
+you trust: the codes carry no credentials, but they decide WHO the
+session connects to, and the DTLS fingerprint inside them is verified
+by the transport itself.
 
 ## 4. TURN without paying
 
@@ -135,8 +162,12 @@ tunneled host. Still, for UDP throughput the options are:
    hosts with a Use button that fills the signaling URL, and a direct
    LAN `ip:port` target when the host advertises one and the ID field
    is empty. Foreign protocol versions are filtered out of the list.
-4. **Manual signaling codes** — planned: offer/answer paste flow as the L4
-   last-resort path; also unblocks debugging when tunnels/registries are
+4. **Manual signaling codes** — **shipped**: the viewer's connect card
+   renders the offer as an `OPCR…` paste code; `opacusr-agent meet`
+   accepts it, prints the answer code back and serves the session
+   (10-minute wait for the hand-carried answer; password handshake
+   unchanged; STUN-only ICE — see §3C for the exact flow and its
+   limits). Also unblocks debugging when tunnels/registries are
    broken.
 
 ## 6. Security notes
@@ -150,9 +181,13 @@ tunneled host. Still, for UDP throughput the options are:
   path (LAN and signaling are separate accept paths — see
   [security.md](security.md) §8.3); TURN credentials stay time-limited
   regardless of where coturn runs.
-- Manual codes (phase 4) must be shown with the same fingerprint warnings
-  as SSH host keys on first use (TOFU is a roadmap item in
-  [security.md](security.md) §10).
+- Manual codes (phase 4) are shown and accepted only through explicit
+  UI/CLI steps (the viewer's «Без сервера: код встречи» panel,
+  `opacusr-agent meet`); the envelope is checksum-protected against a
+  mangled paste, and the password handshake, lockout and ACL layers
+  apply unchanged on this path — the codes decide WHO you reach, the
+  password decides WHO gets in. Exchange codes over a trusted channel
+  (see §3C).
 
 ## 7. Tunnel cookbook (phases 1–2, ready to copy)
 

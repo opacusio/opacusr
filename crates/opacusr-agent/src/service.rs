@@ -33,6 +33,14 @@ use opacusr_transport::webrtc::{
 use crate::config::AgentConfig;
 use crate::session::{CodecChoice, HostEvent, SessionConfig, SessionHost};
 
+/// How long the meeting-code host (`run_meeting`) keeps waiting for the
+/// viewer to paste the answer code: the code may travel through a
+/// messenger, a voice call or a photo — minutes, not the 15 s an ICE
+/// handshake gets once both sides already exchanged descriptions. The
+/// poll also aborts early when the peer connection dies.
+#[cfg(not(target_os = "ios"))]
+const MEETING_CONNECT_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// Decision about an incoming session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDecision {
@@ -1069,6 +1077,86 @@ impl AgentService {
             }
         }
     }
+}
+
+/// Meeting-code session (zero-infra networking Phase 4,
+/// docs/serverless.md §3C): accept the viewer's pasted OFFER code, hand
+/// the ANSWER code back through `answer_tx` (the operator carries it to
+/// the viewer through any channel they share), then serve the session
+/// exactly like every other accepted WebRTC one — same password gate,
+/// ACL layers, capture backends. There is no registry and no signaling:
+/// the codes ARE the signaling, the password handshake still
+/// authenticates the viewer. ICE runs STUN-only (`ice_urls` config) —
+/// minted TURN credentials come from a signaling endpoint's `GET
+/// /turn`, which this flow deliberately skips.
+///
+/// Not built for iOS (no WebRTC stack there).
+#[cfg(not(target_os = "ios"))]
+pub async fn run_meeting(
+    cfg: AgentConfig,
+    demo: bool,
+    offer_code: &str,
+    answer_tx: mpsc::UnboundedSender<String>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+) -> anyhow::Result<()> {
+    use opacusr_transport::meeting::{decode_meeting_code, encode_meeting_code, MeetingKind};
+
+    let (svc_tx, mut svc_rx) = mpsc::unbounded_channel();
+    let svc = AgentService {
+        cfg,
+        events: svc_tx,
+        demo,
+        // The meet operator hands the session password to the viewer
+        // together with the codes — no consent dialog is possible (the
+        // operator IS the consent).
+        unattended: true,
+        my_id: Arc::new(AtomicU64::new(0)),
+        mdns: None,
+    };
+    let gate = svc.auth_gate();
+
+    let offer = decode_meeting_code(offer_code, MeetingKind::Offer)?;
+    let pc = new_peer_connection(&svc.webrtc_config(None)).await?;
+    let mut pending = AnswerPending::new(pc);
+    let answer = pending.accept_offer(&offer).await?;
+    let _ = answer_tx.send(encode_meeting_code(MeetingKind::Answer, &answer));
+    drop(answer_tx);
+
+    // The pumps for the announced data channels must attach the moment
+    // the channels appear — call `finish_within` RIGHT HERE with the
+    // meeting-scale deadline (the answer may take minutes to reach the
+    // viewer by hand). Waiting for the connection first would attach
+    // the pumps minutes late and drop the viewer's first handshake
+    // frame; the channel-collection phase itself absorbs the human
+    // paste step, and the internal connection wait runs against an
+    // already-established link (channels are announced post-DTLS).
+    let transport = pending.finish_within(MEETING_CONNECT_WAIT).await?;
+    let _ = events.send(AgentEvent::Notice(
+        "connected — running the session handshake".into(),
+    ));
+    // The session is keyed by the pasted codes, not a registry id —
+    // peer 0, the same placeholder LAN sessions use.
+    let view_only = SessionDecision::from(svc.cfg.permission_for("")) == SessionDecision::ViewOnly;
+    svc.spawn_host(
+        SecureSession::new(Box::new(transport), None),
+        0,
+        view_only,
+        &gate,
+    );
+
+    // Stay alive until the session ends: spawn_host and its session
+    // pump report through the internal channel; forward everything to
+    // the caller's log while watching for the end.
+    let mut ended = false;
+    while !ended {
+        let ev = svc_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("session event stream closed"))?;
+        ended = matches!(&ev, AgentEvent::SessionEnded { .. });
+        let _ = events.send(ev);
+    }
+    Ok(())
 }
 
 /// Extract `host[:port]` from a `ws://host[:port]/path` URL (the relay
