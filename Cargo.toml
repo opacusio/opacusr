@@ -72,7 +72,7 @@ audiopus = "0.2"
 
 clap = { version = "4", features = ["derive"] }
 toml = "1.1"
-dirs = "6"
+dirs = "7"
 windows-service = "0.8"
 
 webrtc = "0.14"
