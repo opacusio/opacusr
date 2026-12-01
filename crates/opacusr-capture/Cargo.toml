@@ -30,7 +30,7 @@ libc = { version = "0.2", optional = true }
 ashpd = { version = "0.11", optional = true, default-features = false, features = [
     "async-std",
 ] }
-pipewire = { version = "0.8", optional = true }
+pipewire = { version = "0.10", optional = true }
 async-std = { version = "1", optional = true }
 # Output-layout probe (wayland_layout.rs): enumerates the compositor's
 # monitors once per portal negotiation so the consent-dialog streams get

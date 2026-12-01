@@ -534,18 +534,23 @@ fn pipewire_loop(
     use pw::spa::utils::{Direction, SpaTypes};
     use pw::stream::StreamFlags;
 
-    let mainloop = pw::main_loop::MainLoop::new(None).map_err(|e| format!("mainloop: {e}"))?;
-    let context = pw::context::Context::new(&mainloop).map_err(|e| format!("context: {e}"))?;
+    // pipewire-rs 0.10 split owned types into *Box/*Rc wrappers; the
+    // callback-connected session thread uses the Rc family (MainLoopRc
+    // is the loop type IsLoopRc accepts, and CoreRc is what StreamRc
+    // consumes).
+    let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| format!("mainloop: {e}"))?;
+    let context =
+        pw::context::ContextRc::new(&mainloop, None).map_err(|e| format!("context: {e}"))?;
     let core = context
-        .connect_fd(fd, None)
+        .connect_fd_rc(fd, None)
         .map_err(|e| format!("connect fd: {e}"))?;
 
     // One pw stream per negotiated monitor — all live at once, so
     // switching screens never renegotiates with the portal.
-    let mut alive: Vec<(pw::stream::Stream, pw::stream::StreamListener<PwUserData>)> = Vec::new();
+    let mut alive: Vec<(pw::stream::StreamRc, pw::stream::StreamListener<PwUserData>)> = Vec::new();
     for s in streams {
-        let stream = pw::stream::Stream::new(
-            &core,
+        let stream = pw::stream::StreamRc::new(
+            core.clone(),
             &format!("opacusr-screencast-{}", s.node),
             properties! {
                 *pw::keys::MEDIA_TYPE => "Video",
