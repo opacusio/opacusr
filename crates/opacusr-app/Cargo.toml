@@ -100,7 +100,7 @@ eframe = { workspace = true, features = ["accesskit", "default_fonts", "wgpu"] }
 # deliberately excluded: the tray-icon Linux backends need GTK /
 # libappindicator system packages that are not part of the CI image.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tray-icon = { version = "0.26", default-features = false }
+tray-icon = { version = "0.27", default-features = false }
 
 # DWM dark title bar / border (see app::apply_native_chrome), the
 # single-instance guard (mutex/event) and the elevated service install
