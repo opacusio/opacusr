@@ -1153,9 +1153,9 @@ impl App {
                                 let run_task = tokio::spawn(client.run(cmd_rx));
                                 // The session handle must exist before
                                 // the first forwarded event arrives.
-                                let _ = meet_tx.send(MeetingEvent::Established(
-                                    Box::new(SessionHandle::new(cmd_tx, ui_events_rx)),
-                                ));
+                                let _ = meet_tx.send(MeetingEvent::Established(Box::new(
+                                    SessionHandle::new(cmd_tx, ui_events_rx),
+                                )));
                                 forward_events(&mut events, &ui_events_tx).await;
                                 let _ = run_task.await;
                             }
