@@ -22,3 +22,6 @@ Thumbs.db
 *.ps1
 # ...except the driver-package install helpers (they ship with the artifact)
 !driver/iddcx/*.ps1
+# ...except the virtual-printer helper embedded into the agent binary
+# (include_str! — a fresh clone without it does not compile)
+!crates/opacusr-agent/src/printer/*.ps1

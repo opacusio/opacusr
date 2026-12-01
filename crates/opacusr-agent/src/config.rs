@@ -279,8 +279,9 @@ pub struct AgentConfig {
     /// arms the channel.
     pub print_redirect: bool,
     /// Spool directory the print channel watches (default
-    /// `~/OpacusR-Print`). Today it is fed by hand (or a print-to-PDF
-    /// queue); the per-platform virtual printers land here later.
+    /// `~/OpacusR-Print`). Fed by hand, by a print-to-PDF queue, or by
+    /// the per-platform virtual printers (`opacusr-agent printer
+    /// install`, see `printer.rs`).
     pub print_spool_dir: PathBuf,
     /// Host-side TCP tunneling for viewers (SSH-style local forwarding):
     /// `off` | `loopback` (targets must resolve to the host's loopback

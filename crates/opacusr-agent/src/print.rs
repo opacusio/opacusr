@@ -3,10 +3,11 @@
 //!
 //! The spool directory (`print_spool_dir`, default `~/OpacusR-Print`) is
 //! the channel's entry point on the host: printable documents (`.pdf`,
-//! `.png`) dropped there — today by hand or by a print-to-PDF queue,
-//! later by the per-platform virtual printers — are offered to the
-//! connected viewer and, after its explicit accept, streamed as
-//! `PrintChunk`s and printed on the viewer's local printer.
+//! `.png`) dropped there — by hand, by a print-to-PDF queue, or by the
+//! per-platform virtual printers (`opacusr-agent printer install`, see
+//! [`crate::printer`]) — are offered to the connected viewer and, after
+//! its explicit accept, streamed as `PrintChunk`s and printed on the
+//! viewer's local printer.
 //!
 //! Policy (mirrors the spool semantics):
 //! * files are picked up only after two consecutive stable scans (growing

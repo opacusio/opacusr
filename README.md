@@ -34,7 +34,7 @@ Commercial remote-desktop tools route your sessions through the vendor's cloud. 
 | **Audio** — Windows: system sound (WASAPI loopback); Linux/macOS: mic; Opus 48 kHz mono ~32 kbps | ✅ |
 | Remote mouse & keyboard control | ✅ |
 | File transfer (chunked, resumable, SHA-256 verified) | ✅ |
-| **Remote printing (proto v12)** — host spool dir → viewer's local printer after an explicit per-job prompt (SHA-256 verified, 100 MiB cap) | ✅ |
+| **Remote printing (proto v12)** — host spool dir → viewer's local printer after an explicit per-job prompt (SHA-256 verified, 100 MiB cap); a per-platform virtual printer (`opacusr-agent printer install`) feeds the spool from any app's Print dialog | ✅ |
 | Chat | ✅ |
 | Interactive terminal (PTY: ConPTY / openpty) | ✅ |
 | Unattended access (password, challenge-response) | ✅ |
@@ -74,6 +74,11 @@ cargo run --release -p opacusr-agent -- run --server ws://your-server:8080/signa
 opacusr-agent passwd            # prompts for a password
 opacusr-agent id                # print this host's registered ID
 opacusr-agent config            # print config location & summary
+
+# virtual printer feeding the print spool (Windows: elevated prompt;
+# Linux/macOS: sudo)
+opacusr-agent printer install   # "OpacusR-Print" printer → spool dir
+opacusr-agent printer status
 ```
 
 Settings live in `~/.config/opacusr/agent.toml` (Linux), `%APPDATA%\opacusr\agent.toml` (Windows), `~/Library/Application Support/opacusr/agent.toml` (macOS). Notable keys: `server_url`, `name`, `password` / `password_in_keychain`, `fps`, `jpeg_quality`, `scale_percent`, `auto_accept_files`, `download_dir`, `lan_port`, `allow_lan` (serve direct `ip:port` sessions on `lan_port` and advertise them via the mDNS `lan` TXT record; default off; sessions still require the password), `ice_urls` (STUN/TURN), `proxy` (outbound proxy for the internet-facing paths — signaling WebSocket and TCP relay: `socks5://[user:pass@]host:port` with default port 1080, or `http://[user:pass@]host:port` with an explicit port; empty = direct; LAN/direct connections bypass it, WebRTC ICE/UDP cannot traverse it — behind strict firewalls the transport ladder lands on the relayed TCP path), `codec` (`auto` | `h264` | `jpeg` | `av1`), `clipboard_sync`, `adaptive_quality`, `incremental_encode` (H.264 incremental/region encode, proto v11: while the screen is pixel-identical the host sends nothing at all, small changes stream as dirty-region patches the viewer composites — default on), `region_max_percent` (max share of the picture a dirty patch may cover before a full-frame encode; default 25), `audio`, `audio_device` (input-device substring; empty = system sound on Linux — the default output's monitor — and default-output loopback on Windows), `capture` (`auto` | `gdi` | `dxgi`, Windows), `default_permission` (`full` | `view-only` | `deny`), `acl_rules` (per-viewer overrides), `lock_input` (TeamViewer-style: swallow this machine's physical keyboard/mouse while a viewer has full control; Windows LL hooks / Linux evdev grabs, injected remote input still passes, view-only sessions never lock), `privacy_mode` (privacy mode: while a session is active the viewer gets a dedicated virtual display — Xvfb on Linux, the opacusr IddCx virtual monitor on Windows (`driver/iddcx/`, auto-preferred by adapter brand), `privacy_display = auto | off | xvfb:WxH`, a separate desktop the host's physical screens never show; when no virtual display is available the physical displays are blanked instead — a bystander sees a dark monitor while the viewer keeps working; Windows `SC_MONITORPOWER` / X11 `xset dpms force off` / macOS `pmset displaysleepnow`; capture keeps running, fail-open with a notice), auth lockout: `auth_max_attempts` / `auth_window_secs` / `auth_lockout_secs` (defaults 5 / 300 / 60; `0` disables), `turn_api` (fetch time-limited TURN credentials from the server's `GET /turn`; default on), `mdns_advertise` (announce the signaling endpoint over mDNS so viewers on this network can discover the host; default on, `--no-mdns` to disable).

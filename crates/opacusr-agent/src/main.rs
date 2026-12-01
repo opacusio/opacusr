@@ -100,6 +100,27 @@ enum Cmd {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Virtual printer that feeds the host print spool: a machine-wide
+    /// printer "OpacusR-Print" whose jobs land as PDF/PNG documents in
+    /// the spool dir and are offered to the connected viewer (proto v12
+    /// print channel). Windows — the built-in «Microsoft Print To PDF»
+    /// driver + a Local Port (elevated prompt); Linux/macOS — a CUPS
+    /// backend + raw queue (needs root).
+    Printer {
+        #[command(subcommand)]
+        action: PrinterAction,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum PrinterAction {
+    /// Install the virtual printer (Windows: run as Administrator;
+    /// Linux/macOS: run under sudo).
+    Install,
+    /// Remove the virtual printer and its helper files.
+    Remove,
+    /// Show whether the virtual printer is installed.
+    Status,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -211,6 +232,11 @@ async fn main() -> anyhow::Result<()> {
                     opacusr_agent::win_service::dispatch()
                 }
             }
+        },
+        Cmd::Printer { action } => match action {
+            PrinterAction::Install => opacusr_agent::printer::install(),
+            PrinterAction::Remove => opacusr_agent::printer::remove(),
+            PrinterAction::Status => opacusr_agent::printer::status(),
         },
     }
 }
