@@ -44,13 +44,27 @@ arboard = { workspace = true }
 # return None where there is no XDG dialog.
 rfd = { workspace = true }
 
-[target.'cfg(not(target_os = "ios"))'.dependencies]
-# Desktop + Android: the classic glow renderer (the default feature set
-# of eframe, spelled out because the workspace entry carries
-# default-features = false — glutin has no iOS backend, so iOS builds
-# pick wgpu/Metal instead; see the iOS section below).
+# Desktop: the classic glow renderer, full feature set (the workspace
+# entry carries default-features = false — glutin has no iOS backend,
+# so iOS builds pick wgpu/Metal instead; see the iOS section below).
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 eframe = { workspace = true, features = [
     "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "web_screen_reader",
+    "x11",
+] }
+
+# Android: the same glow feature set minus accesskit. eframe 0.35 turns
+# accesskit + NativeActivity into a compile_error (accesskit_winit only
+# supports GameActivity — see eframe src/lib.rs «accesskit feature is
+# only available with android-game-activity»). The APK pipeline is
+# cargo-apk/NativeActivity, so the screen-reader bridge stays off on
+# the phone; switch to GameActivity + gradle if it is ever needed.
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { workspace = true, features = [
     "default_fonts",
     "glow",
     "wayland",
@@ -66,6 +80,7 @@ eframe = { workspace = true, features = [
 # quinn, which CI already compiles for aarch64-linux-android. iOS is
 # excluded — the app is not built there (CI compiles only
 # proto+crypto for aarch64-apple-ios).
+[target.'cfg(not(target_os = "ios"))'.dependencies]
 opacusr-libp2p = { workspace = true }
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
@@ -85,7 +100,7 @@ eframe = { workspace = true, features = ["accesskit", "default_fonts", "wgpu"] }
 # deliberately excluded: the tray-icon Linux backends need GTK /
 # libappindicator system packages that are not part of the CI image.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tray-icon = { version = "0.26", default-features = false }
+tray-icon = { version = "0.27", default-features = false }
 
 # DWM dark title bar / border (see app::apply_native_chrome), the
 # single-instance guard (mutex/event) and the elevated service install

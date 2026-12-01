@@ -79,7 +79,9 @@ impl Tray {
 
         // Menu picks → action + wake. The handler lives for the whole
         // process, so it matches on the stable ids above.
-        tray_icon::menu::MenuEvent::set_event_handler(Some({
+        // tray-icon 0.27 (muda 0.22): the menu-event slot is an
+        // Arc<dyn Fn(MenuEvent)> now, not a generic closure argument.
+        tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new({
             let (actions, wake) = (actions.clone(), wake.clone());
             move |ev: tray_icon::menu::MenuEvent| {
                 if let Some(action) = action_of_id(ev.id().0.as_str()) {
@@ -87,7 +89,7 @@ impl Tray {
                     wake();
                 }
             }
-        }));
+        })));
 
         let builder = TrayIconBuilder::new()
             .with_tooltip("OpacusR — защищённый доступ к рабочему столу")

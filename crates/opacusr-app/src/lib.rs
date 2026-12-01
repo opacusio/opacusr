@@ -37,6 +37,22 @@ pub use app::App;
 
 use egui::Context;
 
+/// egui 0.35: panels (`Panel`, `CentralPanel`) are shown inside a `Ui`
+/// instead of directly on the `Context`. Most of our UI functions still
+/// take the `Context` (they mix panels with windows, input and painting),
+/// so this recreates the root Ui eframe builds for `App::ui` — background
+/// layer, viewport rect — and panels laid out through it stack and reserve
+/// space exactly like the pre-0.35 `panel.show(ctx, …)` path.
+pub fn root_ui(ctx: &Context) -> egui::Ui {
+    egui::Ui::new(
+        ctx.clone(),
+        egui::Id::new((ctx.viewport_id(), "opacusr_root_ui")),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(ctx.viewport_rect()),
+    )
+}
+
 /// Apply the Rev-3 design system (Carlito fonts + dark violet theme)
 /// and CJK-capable fallback fonts so Russian/Chinese text renders even
 /// on minimal systems (best effort — system fonts are usually fine).

@@ -85,9 +85,10 @@ egui = { workspace = true }
 # Full desktop feature set of eframe (workspace entry carries
 # default-features = false) + the NativeActivity event-loop hook.
 # glow/glutin is fine on Android (EGL); iOS uses wgpu instead —
-# glutin has no iOS backend.
+# glutin has no iOS backend. accesskit is omitted: eframe 0.35 makes
+# accesskit + NativeActivity a compile_error (accesskit_winit only
+# supports GameActivity) — see opacusr-app/Cargo.toml.
 eframe = { workspace = true, features = [
-    "accesskit",
     "default_fonts",
     "glow",
     "wayland",

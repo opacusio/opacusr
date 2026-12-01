@@ -1235,7 +1235,12 @@ async fn forward_events(
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+    // eframe 0.35 split the old `App::update` into `logic` (no painting)
+    // and `ui` (painting, receives a root Ui instead of the Context).
+    // All of OpacusR's per-frame work paints, so everything stays in
+    // `ui`; the Context is recovered from the root Ui.
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
         // Re-assert the dark Rev-3 visuals every frame: egui's system
         // theme sync would otherwise repaint the UI light on Windows
         // with a light OS theme.
@@ -1748,54 +1753,58 @@ impl eframe::App for App {
         // toolbar (view.rs). Android keeps a real app bar: there is
         // no native title row on a phone.
         #[cfg(target_os = "android")]
-        egui::TopBottomPanel::top("opacusr_top").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                // Brand: the OpacusR ghost (flat tile) instead of a bare
-                // dot. No "OpacusR" wordmark next to it — the window title
-                // already says it, so the top bar stays clean.
-                crate::branding::icon(ui, &self.brand.logo, 22.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Build marker: lets the user (and support) see which
-                    // binary actually runs — e.g. after an MSI upgrade
-                    // that left an old shortcut or extracted copy around.
-                    ui.label(
-                        egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                            .weak()
-                            .small(),
-                    );
-                    // Android has no window close button (the system
-                    // gesture only backgrounds the activity) — give the
-                    // process a real, discoverable exit.
-                    #[cfg(target_os = "android")]
-                    if ui
-                        .small_button("⏻ Закрыть")
-                        .on_hover_text("Полностью закрыть приложение")
-                        .clicked()
-                    {
-                        std::process::exit(0);
-                    }
-                    if self.session.is_some() && ui.button("⏹ Отключиться").clicked() {
-                        self.disconnect_clicked();
-                    }
-                    if self.session.is_none() {
-                        if tool_button(ui, "👥 Контакты", self.show_contacts)
-                            .on_hover_text("Контакты и устройства в сети (AnyDesk-стиль)")
+        {
+            let mut rui = crate::root_ui(ctx);
+            egui::Panel::top("opacusr_top").show(&mut rui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    // Brand: the OpacusR ghost (flat tile) instead of a bare
+                    // dot. No "OpacusR" wordmark next to it — the window title
+                    // already says it, so the top bar stays clean.
+                    crate::branding::icon(ui, &self.brand.logo, 22.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Build marker: lets the user (and support) see which
+                        // binary actually runs — e.g. after an MSI upgrade
+                        // that left an old shortcut or extracted copy around.
+                        ui.label(
+                            egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .weak()
+                                .small(),
+                        );
+                        // Android has no window close button (the system
+                        // gesture only backgrounds the activity) — give the
+                        // process a real, discoverable exit.
+                        #[cfg(target_os = "android")]
+                        if ui
+                            .small_button("⏻ Закрыть")
+                            .on_hover_text("Полностью закрыть приложение")
                             .clicked()
                         {
-                            self.toggle_drawer(ToolDrawer::Contacts);
+                            std::process::exit(0);
                         }
-                        if tool_button(ui, "⚙ Настройки", self.show_settings)
-                            .on_hover_text("Настройки — боковая панель")
-                            .clicked()
+                        if self.session.is_some() && ui.button("⏹ Отключиться").clicked()
                         {
-                            self.toggle_drawer(ToolDrawer::Settings);
+                            self.disconnect_clicked();
                         }
-                    }
+                        if self.session.is_none() {
+                            if tool_button(ui, "👥 Контакты", self.show_contacts)
+                                .on_hover_text("Контакты и устройства в сети (AnyDesk-стиль)")
+                                .clicked()
+                            {
+                                self.toggle_drawer(ToolDrawer::Contacts);
+                            }
+                            if tool_button(ui, "⚙ Настройки", self.show_settings)
+                                .on_hover_text("Настройки — боковая панель")
+                                .clicked()
+                            {
+                                self.toggle_drawer(ToolDrawer::Settings);
+                            }
+                        }
+                    });
                 });
+                ui.add_space(4.0);
             });
-            ui.add_space(4.0);
-        });
+        }
 
         // Docked drawers: settings (TeamViewer «Options») and contacts
         // (AnyDesk panel) — right-edge panels, full height, one open at
