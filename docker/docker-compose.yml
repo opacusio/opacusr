@@ -17,6 +17,16 @@
 #   Signaling: ws://<host>:8080/signal
 #   Relay:     <host>:8081
 #   ICE:       stun:<host>:3478   and/or   turn:<host>:3478 (time-limited credentials: GET /turn)
+#
+# TLS (M3, built-in wss://): two options —
+#   a) ACME: pass --acme-domain wss.example.org --acme-contact admin@example.org
+#      (the CA dials port 80 for the HTTP-01 challenge — publish it:
+#       "80:80" with the default challenge port, or map 80 onto a
+#       custom --acme-http-port; persist --acme-cache on a volume),
+#   b) own certificate: OPACUSR_TLS_CERT/OPACUSR_TLS_KEY env pair.
+#   Clients then use wss://<host>:8080/signal (health: https://...).
+#   The TCP relay stays plain on purpose (payloads are E2E-encrypted).
+#   Docs: docs/serverless.md §8.
 
 services:
   signaling:
@@ -29,6 +39,7 @@ services:
     ports:
       - "8080:8080" # WebSocket signaling (ws://.../signal) + health (http://.../health)
       - "8081:8081" # TCP relay fallback
+      # - "80:80"    # HTTP-01 challenge port (uncomment for --acme-domain)
     environment:
       RUST_LOG: ${RUST_LOG:-info}
       # Time-limited TURN credentials (GET /turn). Must equal

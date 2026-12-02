@@ -18,7 +18,9 @@ path = "src/lib.rs"
 opacusr-proto = { workspace = true }
 opacusr-crypto = { workspace = true }
 opacusr-transport = { workspace = true }
-opacusr-server = { workspace = true }
+# default-features = false: the ACME issuance (feature `acme`) lives in
+# the standalone server only — agent binaries stay lean.
+opacusr-server = { workspace = true, default-features = false }
 opacusr-capture = { workspace = true }
 opacusr-codec = { workspace = true }
 opacusr-input = { workspace = true }
@@ -100,7 +102,7 @@ tempfile = { workspace = true }
 # the e2e test never exercises the audio path itself
 opacusr-client = { workspace = true, default-features = false }
 # the webrtc_session e2e test boots the real signaling server
-opacusr-server = { workspace = true }
+opacusr-server = { workspace = true, default-features = false }
 
 [features]
 # Audio streaming (Opus). Default on; opt out for toolchains where the

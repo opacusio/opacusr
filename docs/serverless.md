@@ -172,9 +172,10 @@ tunneled host. Still, for UDP throughput the options are:
 
 ## 6. Security notes
 
-- Free tunnels terminate TLS for us: signaling rides `wss://` everywhere,
-  which fixes today's "plain ws:// crosses the network unencrypted" caveat
-  for internet-facing use.
+- Signaling rides `wss://` everywhere — through a free tunnel (§7), the
+  server's built-in TLS termination with ACME issuance, or a one-command
+  Caddy proxy (§8). Plain `ws://` on the internet is a conscious local-only
+  choice, not a gap.
 - Embedded signaling shrinks the trust surface: no third-party host sees
   peer metadata, and the registry has exactly one peer.
 - The password handshake, lockout and rate limits apply unchanged on every
@@ -239,3 +240,74 @@ public if ever needed. The LAN mode (`ip:port`) also works over the
 `opacusr-server <version> — peers: N`; `opacusr-agent id` lists one ID per
 endpoint; the session stats panel's «Соединение» row names the ladder rung
 that won (see §2).
+
+## 8. TLS everywhere (M3): built-in `wss://` — ACME or one-command Caddy
+
+The signaling endpoint should never ride plain `ws://` across the
+internet. The server terminates TLS in-process (rustls) — one TLS port
+carries every route (`/signal`, `/health`, `/turn`, `/metrics`, `/node`;
+`wss://` signaling URLs also derive the right `https://` for `GET /turn`).
+Three ways to get there, pick ONE:
+
+**A. The server does ACME itself (Let's Encrypt, zero extra software):**
+
+```bash
+opacusr-server --acme-domain wss.example.org --acme-contact admin@example.org
+# signaling : wss://0.0.0.0:8080/signal   (TLS terminated in-process)
+# health    : https://0.0.0.0:8080/health
+# tcp relay : 0.0.0.0:8081                (plain — payloads are E2E-encrypted)
+```
+
+- **HTTP-01 challenge**: the CA dials
+  `http://wss.example.org:80/.well-known/acme-challenge/…`, so port 80 must
+  reach the challenge server (it binds `--acme-http-port`, default 80).
+  Behind Docker/NAT: publish port 80 onto the challenge port
+  (`docker -p 80:8080` with `--acme-http-port 8080`), or
+  `setcap cap_net_bind_service=+ep` for unprivileged binds.
+- **First start issues the certificate** (dry-run against
+  `--acme-staging` first — no rate limits, untrusted root), later starts
+  serve the cache (`--acme-cache`, default `./acme`: `cert.pem`,
+  `key.pem`, `cert.json`, `account.json`; the account is bound to the
+  issuing directory — staging and production never cross).
+- **Renewal is age-based**: a background loop re-issues once the
+  certificate is older than 60 days (30 days before the 90-day Let's
+  Encrypt lifetime) and hot-swaps the config without dropping live
+  connections; failures log and retry on the next tick.
+- Clients need nothing new: point both sides at
+  `wss://wss.example.org/signal`.
+
+**B. You already have a certificate (or buy one):**
+
+```bash
+opacusr-server --tls-cert /etc/ssl/fullchain.pem --tls-key /etc/ssl/privkey.pem
+```
+
+The same pair works via env (`OPACUSR_TLS_CERT` / `OPACUSR_TLS_KEY`) —
+which the agent's embedded listener (`signal_listen = true`) also reads.
+ACME stays out of the agent on purpose: issuance belongs to the
+standalone server that faces the internet.
+
+**C. One-command reverse proxy (Caddy terminates TLS for you):**
+
+```bash
+# on the server machine — Caddy fetches/rotates the Let's Encrypt cert itself
+caddy reverse-proxy --from wss.example.org --to 127.0.0.1:8080
+```
+
+Point both sides at `wss://wss.example.org/signal`. The TCP relay port
+(8081) stays plain on purpose: relay payloads are app-encrypted E2E (the
+server never sees session content), so only the signaling port needs a
+proxy. nginx or any other TLS front-end works the same way with its own
+ACME setup; Caddy is the zero-config option.
+
+**Verification:** `curl https://wss.example.org/health` must answer
+`opacusr-server <version> — peers: N` over TLS; the ACME banner names the
+issuance mode (fresh/cached) and the challenge server address.
+
+> **Verified (v0.19.0 WIP):** the ACME flow runs end-to-end against
+> Pebble (the Let's Encrypt test server) with real HTTP-01 validation —
+> account, order, challenge answers served by the in-process listener,
+> finalize, certificate pick-up, cache write and a second run hitting
+> the cache (`crates/opacusr-server/tests/acme_pebble.rs`); the TLS
+> listener itself is covered by a self-signed `wss://` Register →
+> Welcome loopback roundtrip plus the plain-HTTP-must-fail check.

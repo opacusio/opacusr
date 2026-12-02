@@ -90,6 +90,24 @@ export OPACUSR_NODES=ws://us-1.example.org:8080      # опционально: U
 `opacusr_node_links` наблюдают mesh. Модель маршрутизации —
 [architecture.md](docs/architecture.md) §5.1.
 
+**TLS везде** (встроенный `wss://`): сервер терминирует TLS сам — парой
+своих сертификатов или автоматическим выпуском Let's Encrypt (HTTP-01,
+challenge-порт 80 по умолчанию):
+
+```bash
+opacusr-server --acme-domain wss.example.org --acme-contact admin@example.org
+# signaling : wss://0.0.0.0:8080/signal   (TLS терминируется в процессе)
+# health    : https://0.0.0.0:8080/health
+# tcp relay : 0.0.0.0:8081                (plain: payload шифруется E2E)
+# acme      : кэш ./acme, обновление подменяет сертификат без разрыва соединений
+```
+
+или `--tls-cert/--tls-key` (env `OPACUSR_TLS_CERT`/`OPACUSR_TLS_KEY` — тот
+же набор читает embedded-listener агента), или одна команда Caddy перед
+сервером (`caddy reverse-proxy --from wss.example.org --to 127.0.0.1:8080`).
+Пробный выпуск — сначала с `--acme-staging`. Подробности —
+[serverless.md](docs/serverless.md) §8.
+
 ### 2. Сторона хоста (управляемая машина)
 
 ```bash

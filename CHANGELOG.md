@@ -6,6 +6,44 @@ SemVer-ish (breaking protocol changes bump the minor until 1.0).
 
 ## [Unreleased]
 
+### TLS везде — встроенный wss:// (M3 TLS everywhere)
+
+- **rustls-терминирование в сервере** (`serve_tls`): все маршруты
+  (`/signal`, `/health`, `/turn`, `/metrics`, `/node`) на одном
+  TLS-порту; сертификат — либо парой `--tls-cert/--tls-key` (env
+  `OPACUSR_TLS_CERT`/`OPACUSR_TLS_KEY`), либо автоматическим выпуском
+  Let's Encrypt. TLS-listener реализует публичный трейт
+  `axum::serve::Listener`, поэтому `ConnectInfo<SocketAddr>` (лимиты по
+  IP, логи) работает и под TLS; ошибка рукопожатия (сканер, plain HTTP
+  против TLS-порта) логируется и не роняет accept-цикл.
+- **ACME (RFC 8555, HTTP-01)** за фичей `acme` (включена по умолчанию
+  у standalone-сервера; сборки агента её не тянут): аккаунт → заказ →
+  ответы challenge ин-процессным HTTP-сервером (`--acme-http-port`,
+  по умолчанию 80; за Docker/NAT публикуйте внешний 80 на него) →
+  finalize → сертификат. Флаги: `--acme-domain`,
+  `--acme-cache` (по умолчанию `./acme`: cert.pem, key.pem, cert.json,
+  account.json — секретные файлы в 0600), `--acme-contact`,
+  `--acme-staging` (пробный каталог без rate-limit).
+- **Кэш и горячее обновление**: рестарт переиспользует живой сертификат
+  (метаданные помнят выпустивший каталог — staging и production не
+  пересекаются); фоновый обновлятель перевыпускает сертификат старше 60
+  дней (за 30 дней до 90-дневного срока LE) и подменяет конфиг на лету
+  без разрыва соединений — неудача логируется и повторяется на
+  следующем тике.
+- **Mesh узлов** следует объявленным `wss://` URL (tokio-tungstenite
+  сервера получил rustls-фичу); TCP-релей остаётся plain сознательно —
+  payload шифруется E2E, серверу его содержимое неведомо.
+- **Агент**: embedded-listener (`signal_listen`) читает ту же пару env
+  `OPACUSR_TLS_CERT`/`OPACUSR_TLS_KEY`; выпуск ACME — только в
+  standalone-сервере.
+- Доки: serverless.md §8 «TLS everywhere» (три режима: ACME / свои
+  сертификаты / одна команда Caddy), README en/ru, roadmap M3.
+- Тесты: `wss://`-цикл Register→Welcome через реальный serve_tls с
+  самоподписанным сертификатом (+ проверка, что plain HTTP против
+  TLS-порта не отвечает); живой e2e ACME против Pebble с настоящей
+  HTTP-01 валидацией (gated env, в CI компилируется без запуска).
+  Итого 391 тест / 41 сьют.
+
 ### Мультинодовый сигналинг — сервер v2 (M3 Server v2)
 
 - **Кластер узлов**: зритель, подключенный к узлу A, достаёт хост на

@@ -90,6 +90,24 @@ URLs, relay hosts) for geo-DNS / load-balancer frontends; new metrics
 `opacusr_node_links` observe the mesh. See
 [architecture.md](docs/architecture.md) §5.1 for the routing model.
 
+**TLS everywhere** (built-in `wss://`): the server terminates TLS itself
+— with your own certificate pair or with automatic Let's Encrypt
+issuance (HTTP-01, challenge port 80 by default):
+
+```bash
+opacusr-server --acme-domain wss.example.org --acme-contact admin@example.org
+# signaling : wss://0.0.0.0:8080/signal   (TLS terminated in-process)
+# health    : https://0.0.0.0:8080/health
+# tcp relay : 0.0.0.0:8081                (plain: payloads are E2E-encrypted)
+# acme      : cache ./acme, renewal hot-swaps without dropping connections
+```
+
+or `--tls-cert/--tls-key` (env `OPACUSR_TLS_CERT`/`OPACUSR_TLS_KEY` — the
+agent's embedded listener reads the same pair), or one command of Caddy
+in front (`caddy reverse-proxy --from wss.example.org --to 127.0.0.1:8080`).
+Dry-run the issuance with `--acme-staging` first. See
+[serverless.md](docs/serverless.md) §8.
+
 ### 2. Host side (the machine to be controlled)
 
 ```bash

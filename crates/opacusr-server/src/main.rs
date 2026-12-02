@@ -1,10 +1,11 @@
 //! `opacusr-server` — self-hostable signaling + relay server binary.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
-use opacusr_server::{directory, AppState, Limits, NodeInfo, TurnConfig};
+use opacusr_server::{directory, tls, AppState, Limits, NodeInfo, TurnConfig};
 
 /// OpacusR signaling & relay server.
 #[derive(Debug, Parser)]
@@ -19,6 +20,38 @@ struct Cli {
     /// TCP relay port (fallback when direct WebRTC is blocked).
     #[arg(long, default_value_t = 8081)]
     relay_port: u16,
+    /// TLS certificate chain (PEM) for the built-in wss:// — together
+    /// with --tls-key the server terminates TLS itself (wss://, https
+    /// for /health and /turn). Mutually exclusive with --acme-domain.
+    #[arg(long, env = "OPACUSR_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// TLS private key (PEM) for the built-in wss://.
+    #[arg(long, env = "OPACUSR_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// ACME domain for automatic Let's Encrypt issuance (HTTP-01): the
+    /// server obtains and renews its own wss:// certificate. Mutually
+    /// exclusive with --tls-cert/--tls-key. Feature `acme` (default on).
+    #[cfg(feature = "acme")]
+    #[arg(long, env = "OPACUSR_ACME_DOMAIN", conflicts_with_all = ["tls_cert", "tls_key"])]
+    acme_domain: Option<String>,
+    /// Cache directory for the ACME account, certificate and metadata.
+    #[cfg(feature = "acme")]
+    #[arg(long, env = "OPACUSR_ACME_CACHE", default_value = "acme")]
+    acme_cache: PathBuf,
+    /// Port the ACME challenge server binds for HTTP-01 (the CA dials
+    /// port 80 — map a published port onto this one behind Docker/NAT).
+    #[cfg(feature = "acme")]
+    #[arg(long, env = "OPACUSR_ACME_HTTP_PORT", default_value_t = 80)]
+    acme_http_port: u16,
+    /// Account contact for ACME (email; mailto: added when missing).
+    #[cfg(feature = "acme")]
+    #[arg(long, env = "OPACUSR_ACME_CONTACT")]
+    acme_contact: Option<String>,
+    /// Use the Let's Encrypt staging directory (no rate limits, untrusted
+    /// root) — for testing the ACME setup before the real issuance.
+    #[cfg(feature = "acme")]
+    #[arg(long, env = "OPACUSR_ACME_STAGING")]
+    acme_staging: bool,
 }
 
 /// Parse `OPACUSR_PUBLIC_RELAY` (`host` or `host:port`) into the parts a
@@ -67,14 +100,75 @@ async fn main() -> anyhow::Result<()> {
     let http = tokio::net::TcpListener::bind(http_addr).await?;
     let relay = tokio::net::TcpListener::bind(relay_addr).await?;
 
+    // ---- TLS (M3: built-in wss://) ----
+    // Either a manual cert/key pair or ACME issuance owns the signaling
+    // listener; both are mutually exclusive (clap enforces the flag
+    // combination, this code enforces the single move).
+    let mut tls_listener: Option<tls::TlsListener> = None;
+    let mut http = Some(http);
+    if let (Some(cert), Some(key)) = (&cli.tls_cert, &cli.tls_key) {
+        let handle = tls::TlsHandle::from_pem_files(cert, key)?;
+        tls_listener = Some(tls::TlsListener::new(
+            http.take().expect("manual TLS owns the listener"),
+            handle,
+        ));
+    }
+    #[cfg(feature = "acme")]
+    if let Some(domain) = &cli.acme_domain {
+        let contact = cli
+            .acme_contact
+            .as_deref()
+            .map(|c| c.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cfg = opacusr_server::acme::AcmeConfig {
+            domain: domain.trim().to_lowercase(),
+            cache_dir: cli.acme_cache.clone(),
+            http_port: cli.acme_http_port,
+            contact: contact.into_iter().collect(),
+            staging: cli.acme_staging,
+            directory: None,
+            root_pem: None,
+        };
+        let store = opacusr_server::acme::ChallengeStore::default();
+        let addr = opacusr_server::acme::bind_challenge_server(cfg.http_port, &store).await?;
+        let handle = tls::TlsHandle::empty();
+        let info = opacusr_server::acme::run(&cfg, &handle, &store).await?;
+        eprintln!(
+            "acme            : {} for {} (cache {}, challenge server on {})",
+            if info.cache_hit {
+                "cached certificate"
+            } else {
+                "fresh issuance"
+            },
+            cfg.domain,
+            cfg.cache_dir.display(),
+            addr
+        );
+        tls_listener = Some(tls::TlsListener::new(
+            http.take().expect("ACME owns the listener"),
+            handle,
+        ));
+    }
+    let (sig_line, health_line) = if tls_listener.is_some() {
+        (
+            format!("wss://{http_addr}/signal"),
+            format!("https://{http_addr}/health"),
+        )
+    } else {
+        (
+            format!("ws://{http_addr}/signal"),
+            format!("http://{http_addr}/health"),
+        )
+    };
+
     eprintln!("┌──────────────────────────────────────────────┐");
     eprintln!(
         "│        OpacusR server v{}                 │",
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("├──────────────────────────────────────────────┤");
-    eprintln!("│ signaling (ws) : ws://{http_addr}/signal      ");
-    eprintln!("│ health check   : http://{http_addr}/health    ");
+    eprintln!("│ signaling : {sig_line}  ");
+    eprintln!("│ health check   : {health_line}  ");
     eprintln!("│ tcp relay      : {relay_addr}                 ");
     eprintln!("└──────────────────────────────────────────────┘");
 
@@ -227,6 +321,12 @@ async fn main() -> anyhow::Result<()> {
         mesh_urls,
         directory,
     ));
-    opacusr_server::serve(http, relay, state).await?;
+    match tls_listener {
+        Some(tls) => opacusr_server::serve_tls(relay, state, tls).await?,
+        None => {
+            let http = http.take().expect("plain mode keeps the listener");
+            opacusr_server::serve(http, relay, state).await?
+        }
+    }
     Ok(())
 }

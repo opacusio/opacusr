@@ -17,8 +17,11 @@
 //! relay tickets, and time-limited TURN credential minting (coturn REST
 //! API).
 
+#[cfg(feature = "acme")]
+pub mod acme;
 pub mod directory;
 pub mod node;
+pub mod tls;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -962,11 +965,57 @@ async fn turn_route(
 }
 
 /// Serve the signaling + relay stack on the two listeners until shutdown.
+///
+/// Plain signaling (`ws://`). For the built-in `wss://` (M3 — TLS
+/// everywhere) use [`serve_tls`]: same routes, TLS terminated in-process
+/// by rustls, certificate supplied by the caller (files or ACME).
 pub async fn serve(
     http: tokio::net::TcpListener,
     relay: tokio::net::TcpListener,
     state: Arc<AppState>,
 ) -> std::io::Result<()> {
+    serve_stack(relay, state.clone()).await?;
+    axum::serve(
+        http,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+}
+
+/// Serve the signaling + relay stack with in-process TLS termination
+/// (M3): every route (`/signal`, `/health`, `/turn`, `/metrics`,
+/// `/node`) rides one TLS port. The relay stays plain TCP (its payloads
+/// are app-encrypted E2E).
+pub async fn serve_tls(
+    relay: tokio::net::TcpListener,
+    state: Arc<AppState>,
+    tls: tls::TlsListener,
+) -> std::io::Result<()> {
+    if !tls.handle().is_ready() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TLS listener has no certificate loaded",
+        ));
+    }
+    serve_stack(relay, state.clone()).await?;
+    // The no-op tap_io wrap is the documented way to keep
+    // `ConnectInfo<SocketAddr>` extraction (per-IP rate limits, logging)
+    // on a custom Listener: axum's blanket Connected impl covers
+    // TapIo<L, F> with L::Addr.
+    use axum::serve::ListenerExt;
+    axum::serve(
+        tls.tap_io(|_| {}),
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+}
+
+/// Shared background machinery for both serve flavors: the relay
+/// accept loop, the immediate directory self-announce (the janitor
+/// re-announces on the heartbeat cadence — without this a freshly
+/// started node is invisible to the rest of the cluster for one janitor
+/// interval), the janitor itself and the mesh connectors.
+async fn serve_stack(relay: tokio::net::TcpListener, state: Arc<AppState>) -> std::io::Result<()> {
     let st = state.clone();
     tokio::spawn(async move {
         loop {
@@ -999,11 +1048,7 @@ pub async fn serve(
     }
     AppState::spawn_janitor(state.clone());
     node::spawn_mesh_connectors(state.clone());
-    axum::serve(
-        http,
-        router(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    Ok(())
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {

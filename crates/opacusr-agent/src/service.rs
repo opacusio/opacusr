@@ -349,8 +349,45 @@ impl AgentService {
             Limits::from_env(),
             TurnConfig::from_env(),
         ));
+        // Built-in wss:// for the embedded listener (M3 TLS): the same
+        // env pair the standalone server takes. ACME stays out of the
+        // agent on purpose (the issuance lives in opacusr-server).
+        let mut tls_listener = None;
+        let mut http = Some(http);
+        if let (Some(cert), Some(key)) = (
+            std::env::var("OPACUSR_TLS_CERT").ok(),
+            std::env::var("OPACUSR_TLS_KEY").ok(),
+        ) {
+            if !cert.trim().is_empty() && !key.trim().is_empty() {
+                match opacusr_server::tls::TlsHandle::from_pem_files(
+                    std::path::Path::new(cert.trim()),
+                    std::path::Path::new(key.trim()),
+                ) {
+                    Ok(handle) => {
+                        tls_listener = Some(opacusr_server::tls::TlsListener::new(
+                            http.take().expect("embedded TLS owns the listener"),
+                            handle,
+                        ));
+                        let _ = self.events.send(AgentEvent::Notice(
+                            "embedded signaling serves TLS (wss://) from OPACUSR_TLS_CERT/OPACUSR_TLS_KEY".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = self.events.send(AgentEvent::Notice(format!(
+                            "OPACUSR_TLS_CERT/OPACUSR_TLS_KEY rejected ({e}); embedded signaling stays plain"
+                        )));
+                    }
+                }
+            }
+        }
+        let http = http.take().expect("plain mode keeps the listener");
         tokio::spawn(async move {
-            if let Err(e) = opacusr_server::serve(http, relay, state).await {
+            let serve_result = if let Some(tls) = tls_listener {
+                opacusr_server::serve_tls(relay, state, tls).await
+            } else {
+                opacusr_server::serve(http, relay, state).await
+            };
+            if let Err(e) = serve_result {
                 tracing::warn!(target: "opacusr", "embedded signaling stopped: {e}");
             }
         });

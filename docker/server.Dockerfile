@@ -30,6 +30,10 @@ COPY --from=builder /build/target/release/opacusr-server /usr/local/bin/opacusr-
 USER opacusr
 
 EXPOSE 8080 8081
+# Optional: the HTTP-01 challenge port for the built-in ACME
+# (--acme-domain). Publish it when you run with ACME:
+#   docker run -p 80:80 ... opacusr-server --acme-domain ...
+EXPOSE 80
 
 # RUST_LOG: error | info (default) | debug | trace
 ENV RUST_LOG=info
