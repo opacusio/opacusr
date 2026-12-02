@@ -38,6 +38,14 @@ async fn spawn_host_with_policy(
         viewers: policy.into(),
         // LAN sessions decide by `permission_for("")` — full control.
         default_permission: "full".into(),
+        // The policy e2e runs TWO live sessions concurrently in one
+        // process — exactly the scenario the vendored OpenH264 cannot
+        // survive on macOS CI (SIGSEGV on concurrent encoder/decoder
+        // init, seen twice on run 46857342377 even with the
+        // single-threaded harness). The policy assertions never look at
+        // the video payload, so the lighter Rust JPEG codec carries the
+        // stream and OpenH264 is never instantiated here.
+        codec: "jpeg".into(),
         ..Default::default()
     };
     let census = std::sync::Arc::new(SessionCensus::default());
