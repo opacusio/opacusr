@@ -65,6 +65,31 @@ sed -i "s/CHANGE_ME_opacusr_turn_secret/$(openssl rand -hex 32)/" turnserver.con
 docker compose up -d
 ```
 
+**Multi-node deployments** (one small cluster instead of one box): nodes
+share a peer directory and route signaling to each other over a
+node-to-node mesh — a viewer connected to node A reaches a host
+registered on node B, and every node serves its own TCP relay (a ticket
+is only valid on the node that minted it, so both peers dial the
+host's node). The default in-process directory serves a single node;
+shared routing needs Redis and a stable identity on every node:
+
+```bash
+export OPACUSR_NODE_SECRET=$(openssl rand -hex 32)   # one value per deployment
+export OPACUSR_REDIS_URL=redis://redis-host:6379     # shared directory (build with --features store-redis)
+export OPACUSR_NODE_ID=eu-1                          # stable node id
+export OPACUSR_REGION=eu-central                     # exposed on GET /nodes
+export OPACUSR_PUBLIC_URL=ws://eu-1.example.org:8080 # what other nodes dial for mesh links
+export OPACUSR_PUBLIC_RELAY=eu-1.example.org:8081    # advertised relay address inside tickets
+export OPACUSR_NODES=ws://us-1.example.org:8080      # optional: peer URLs probed before discovery
+```
+
+Without the variables nothing changes — the server stays a plain
+single node. `GET /nodes` lists the live cluster (ids, regions, mesh
+URLs, relay hosts) for geo-DNS / load-balancer frontends; new metrics
+`opacusr_node_forwards_total`, `opacusr_node_forward_errors_total` and
+`opacusr_node_links` observe the mesh. See
+[architecture.md](docs/architecture.md) §5.1 for the routing model.
+
 ### 2. Host side (the machine to be controlled)
 
 ```bash

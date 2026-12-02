@@ -770,37 +770,52 @@ impl SessionClient {
         server_url: &str,
         proxy: Option<&opacusr_transport::proxy::Proxy>,
     ) -> Result<RelayTransport, TransportError> {
-        // Ask the host to allocate a relay ticket.
+        // Ask the host to allocate a relay ticket (proto v14: the zero
+        // ticket IS the «please allocate» request; the host answers with
+        // the minted ticket — whose address is authoritative, since in a
+        // multi-node deployment the ticket only exists on the host's
+        // home node).
         sig.send(&SignalMessage::PeerSend(PeerSend {
             to: host_id,
             payload: PeerPayload::RelayUse {
                 ticket: [0u8; 16],
                 port: 0,
+                host: String::new(),
             },
         }))
         .await?;
-        let (ticket, port) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            loop {
-                match sig.recv().await? {
-                    SignalMessage::PeerRecv(p) if p.from == host_id => match p.payload {
-                        PeerPayload::RelayUse { ticket, port } => return Ok((ticket, port)),
-                        other => {
-                            return Err(TransportError::Signaling(format!(
-                                "unexpected payload {other:?}"
-                            )));
+        let (ticket, port, host) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    match sig.recv().await? {
+                        SignalMessage::PeerRecv(p) if p.from == host_id => match p.payload {
+                            PeerPayload::RelayUse { ticket, port, host } => {
+                                return Ok((ticket, port, host))
+                            }
+                            other => {
+                                return Err(TransportError::Signaling(format!(
+                                    "unexpected payload {other:?}"
+                                )));
+                            }
+                        },
+                        SignalMessage::Error { message } => {
+                            return Err(TransportError::Signaling(message))
                         }
-                    },
-                    SignalMessage::Error { message } => {
-                        return Err(TransportError::Signaling(message))
+                        _ => continue,
                     }
-                    _ => continue,
                 }
-            }
-        })
-        .await
-        .map_err(|_| TransportError::Timeout)??;
+            })
+            .await
+            .map_err(|_| TransportError::Timeout)??;
 
-        let host = relay_host(server_url)?;
+        // Dial the relay the ticket belongs to: the advertised host when
+        // the node provides one, else the signaling endpoint's host
+        // (single-node legacy).
+        let host = if host.is_empty() {
+            relay_host(server_url)?
+        } else {
+            host
+        };
         RelayTransport::connect_via(&format!("{host}:{port}"), ticket, RelayRole::Viewer, proxy)
             .await
     }

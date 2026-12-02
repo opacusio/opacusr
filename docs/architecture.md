@@ -101,10 +101,40 @@ webrtc-rs 0.14 has no *negotiated* channels, so the standard pattern is used: th
 
 `opacusr-server/src/lib.rs` runs two listeners:
 
-- **WebSocket (axum 0.8), port 8080** — `/signal` for peers, `/health` for monitoring. Messages are bincode-encoded `SignalMessage`s: `Register` → `Welcome(peer_id)`; `RequestSession` → `SessionIncoming`; SDP/ICE are relayed opaquely inside `PeerPayload::WebrtcSdp/WebrtcIce`; `RelayUse` tells both sides to fall back to the relay.
+- **WebSocket (axum 0.8), port 8080** — `/signal` for peers, `/health` for monitoring, `/metrics` (Prometheus), `/node` for the node-to-node mesh and `/nodes` for the live cluster listing. Messages are bincode-encoded `SignalMessage`s: `Register` → `Welcome(peer_id)`; `RequestSession` → `SessionIncoming`; SDP/ICE are relayed opaquely inside `PeerPayload::WebrtcSdp/WebrtcIce`; `RelayUse` tells both sides to fall back to the relay.
 - **TCP relay, port 8081** — `RelayHub`, described above.
 
 The registry maps `PeerId → connection`, prunes hosts whose heartbeat has lapsed, and never touches session content.
+
+### 5.1 Multi-node signaling (Server v2)
+
+One node's registry cannot leave the process (live WebSocket handles), so
+everything that ROUTING needs lives in a shared **directory**
+(`opacusr-server/src/directory.rs`): `peer → home node` entries with TTLs
+(heartbeats refresh them, a crashed node's entry expires) and
+`node → NodeInfo` self-announcements (id, region, the `ws(s)://` URL other
+nodes dial for mesh links, the advertised relay host). Backends: an
+in-process `MemoryDirectory` (the default, single node) and `RedisDirectory`
+behind the `store-redis` feature (`OPACUSR_REDIS_URL`) — both implement the
+same `Directory` trait, so scaling a deployment out is a config change.
+
+Peer-addressed messages route through `dispatch → route`: the LOCAL
+registry is checked first (a hit wins even over a stale directory entry),
+then the directory names the peer's home node and the **node mesh**
+(`opacusr-server/src/node.rs`) forwards the message over a persistent
+`/node` WebSocket link (`Forward {id, to, from_peer, origin, msg}` answered
+by `Delivered`/`DeliverFailed` — the sender's viewer gets the same
+`SessionFailed`/`Error` shape a single-node server would have produced).
+Mesh links are authenticated with a shared deployment secret
+(`OPACUSR_NODE_SECRET`, compared as constant-time SHA-256 digests), are
+lazy (the first forwarded message dials) and self-healing (the janitor
+re-dials every live directory node without a link — configured
+`OPACUSR_NODES` URLs first, so a cluster scales by just starting another
+node). A relay ticket is only valid on the node that minted it, so
+`RelayTicket`/`RelayUse` carry the minting node's advertised relay host
+(proto v14) and both peers dial THAT node — relays scale horizontally by
+adding nodes. `GET /nodes` exposes the live cluster with regions
+(`OPACUSR_REGION`) for geo-DNS / load-balancer frontends.
 
 ## 6. Threading model
 
@@ -115,6 +145,7 @@ The registry maps `PeerId → connection`, prunes hosts whose heartbeat has laps
 ## 7. Testing strategy
 
 - Unit tests per crate (framing round-trips, crypto seal/open/replay, chunker, config).
-- Server integration tests (`crates/opacusr-server/tests/integration.rs`) — registry + relay behavior.
+- Server integration tests (`crates/opacusr-server/tests/integration.rs`) — registry + relay behavior (incl. the full client-facing fallback choreography on one node).
+- Multi-node e2e (`crates/opacusr-server/tests/multinode.rs`) — TWO nodes over ONE shared in-process directory: mesh forwarding both ways, the relay ticket minted on the host's node with the advertised address, honest offline after the host leaves; `node_route_auth_and_disable` covers the mesh secret (401 / 503).
 - WebRTC loopback tests (`crates/opacusr-transport/tests/loopback.rs`) — real DTLS handshake in-process, 100 KiB chunks.
 - **E2E** (`crates/opacusr-agent/tests/full_session.rs`) — a viewer and a host in the same process over TCP: authentication, 5 real frames at 320×200, input injection through a `SharedInjector` test double, chat, a 129 KiB file upload verified by SHA-256, a PTY terminal session with an output marker, RTT measurement and clean disconnect.

@@ -65,6 +65,31 @@ sed -i "s/CHANGE_ME_opacusr_turn_secret/$(openssl rand -hex 32)/" turnserver.con
 docker compose up -d
 ```
 
+**Кластер из нескольких узлов** (вместо одной машины): узлы делят общий
+справочник пиров и маршрутизируют сигналинг друг другу через mesh-связи —
+зритель, подключенный к узлу A, достаёт хост, зарегистрированный на узле
+B, и каждый узел несёт свой TCP-релей (тикет действителен только на
+выпустившем его узле, поэтому оба пира подключаются к узлу хоста). По
+умолчанию справочник в памяти и обслуживает один узел; общая
+маршрутизация требует Redis и стабильной идентичности на каждом узле:
+
+```bash
+export OPACUSR_NODE_SECRET=$(openssl rand -hex 32)   # одно значение на развёртывание
+export OPACUSR_REDIS_URL=redis://redis-host:6379     # общий справочник (сборка с --features store-redis)
+export OPACUSR_NODE_ID=eu-1                          # стабильный id узла
+export OPACUSR_REGION=eu-central                     # виден на GET /nodes
+export OPACUSR_PUBLIC_URL=ws://eu-1.example.org:8080 # адрес для mesh-связей других узлов
+export OPACUSR_PUBLIC_RELAY=eu-1.example.org:8081    # рекламируемый адрес релея внутри тикетов
+export OPACUSR_NODES=ws://us-1.example.org:8080      # опционально: URL пиров для probe до обнаружения
+```
+
+Без переменных ничего не меняется — сервер остаётся обычным одиночным
+узлом. `GET /nodes` показывает живой кластер (id, регионы, mesh-URL,
+адреса релеев) для geo-DNS/балансировщиков; метрики
+`opacusr_node_forwards_total`, `opacusr_node_forward_errors_total` и
+`opacusr_node_links` наблюдают mesh. Модель маршрутизации —
+[architecture.md](docs/architecture.md) §5.1.
+
 ### 2. Сторона хоста (управляемая машина)
 
 ```bash

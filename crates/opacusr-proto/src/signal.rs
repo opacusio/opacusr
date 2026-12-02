@@ -79,7 +79,21 @@ pub enum PeerPayload {
     /// Switch to the TCP relay fallback: the sender allocated a ticket and
     /// is about to connect to `host:port` with role=Host; the receiver
     /// must connect with the same ticket and role=Viewer.
-    RelayUse { ticket: [u8; 16], port: u16 },
+    ///
+    /// The zero ticket (`[0; 16]`, port 0) is the «please allocate»
+    /// request: the host answers with its own `RelayAlloc` → `RelayTicket`
+    /// ticket echoed back in a fresh `RelayUse` (multi-node: the ticket
+    /// only exists on the node that minted it, so the receiving side
+    /// needs the minting node's address, not its own).
+    RelayUse {
+        ticket: [u8; 16],
+        port: u16,
+        /// Public `host` (no port) of the TCP relay the ticket lives on —
+        /// the minting node's advertised address. Empty = same host as
+        /// the signaling endpoint (single-node deployments, legacy).
+        #[serde(default)]
+        host: String,
+    },
 }
 
 impl PeerPayload {
@@ -88,7 +102,9 @@ impl PeerPayload {
     /// string whose UTF-8 length dominates the bincode envelope.
     pub fn max_len(&self) -> usize {
         match self {
-            PeerPayload::Accept | PeerPayload::RelayUse { .. } => 64,
+            PeerPayload::Accept => 64,
+            // 64-byte envelope + the relay-host string.
+            PeerPayload::RelayUse { host, .. } => 64 + host.len(),
             PeerPayload::Reject { reason } => reason.len(),
             PeerPayload::SdpOffer { sdp } | PeerPayload::SdpAnswer { sdp } => sdp.len(),
         }
@@ -123,8 +139,15 @@ pub struct RelayAlloc;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayTicket {
     pub ticket: [u8; 16],
-    /// TCP port of the relay listener on the same server host.
+    /// TCP port of the relay listener on the minting node.
     pub port: u16,
+    /// Public `host` (no port) of the minting node's TCP relay. Empty =
+    /// same host as the signaling endpoint (single-node deployments —
+    /// every node before multi-node support). Multi-node clients MUST
+    /// dial `host:port` — a relay ticket is only valid on the node that
+    /// minted it.
+    #[serde(default)]
+    pub host: String,
 }
 
 /// Every signaling message.

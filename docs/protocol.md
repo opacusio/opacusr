@@ -43,10 +43,13 @@ PeerPayload::WebrtcIce (candidates) ◄──►  ◄─►  both ways
      │ direct WebRTC session │
      └───────────────────────┘
      ┌──── ICE failed ───────┐
-Viewer RelayAlloc            ──►  ticket=16 random bytes
-◄──  RelayTicket {ticket}         │
-host  RelayUse {ticket}      ◄──  ──►  notify host
-both connect to tcp relay :8081
+Viewer RelayUse {ticket:[0;16], port:0} ──►  «please allocate»
+host  RelayAlloc              ──►  server mints RelayTicket
+                                   {ticket, port, host} (v14:
+                                   host = the minting node's relay)
+host  RelayUse {ticket, port, host} ◄──  ──►  echoed to the viewer
+both connect to the minting node's relay at host:port
+(host empty = same host as the signaling endpoint, single node)
 preamble: [ticket:16][role:1]  (role 0 = host, 1 = viewer)
      └───────────────────────┘
 ```
@@ -213,3 +216,5 @@ The transport is reliable + ordered, so chunks need no ack window: out-of-order 
 - proto v9 (0.11.0): the payload codec moved from bincode 1.x to bincode 2.x `config::standard()` (varint integers). The framing, the handshake shape and all `Message`/`SignalMessage` types are unchanged; only the byte encoding of payloads differs. The single source of the configuration is `opacusr_proto::framing::bincode_config()`. The mDNS TXT `proto` record (LAN discovery) carries the same number, so mismatched peers are filtered out before anyone dials.
 - proto v11 (0.19.0 WIP): `VideoFrame` gained a trailing `region: Option<FrameRect>` — the dirty-region patch of the H.264 incremental/region encode. When set, `data` carries only that rectangle (`width`/`height` stay the stream size) and the viewer composites it over the previous picture; identical ticks send nothing at all. The struct layout change is why the version bumps — pre-v11 peers would misparse every frame; the strict handshake keeps mixed pairs apart (bincode discriminants of existing `Message` variants are untouched).
 - proto v12 (0.19.0 WIP): five new `Message` variants for the print channel (`PrintOffer`/`PrintAccept`/`PrintChunk`/`PrintResult`/`PrintCancel`) plus the `PrintFormat` document-format tag. All variants are appended, so the bincode discriminants of every earlier message stay stable; the version bump keeps pre-v12 peers (who could not decode the new variants) from ever receiving them.
+- proto v13 (0.19.0 WIP): the session handshake `AuthResponse` gained `identity_pub`/`identity_sig` — the viewer's challenge-signed Ed25519 device identity, verified post-handshake and exposed as a SHA-256 fingerprint for the strong `peer_fingerprint` ACL rules (see security.md). The struct-widening bump keeps mixed pairs apart — bincode reads struct fields positionally, so an old encoder's shorter `AuthResponse` would misparse.
+- proto v14 (0.19.0 WIP): `RelayTicket` and `PeerPayload::RelayUse` gained a trailing `host` string — the public address of the node that minted the relay ticket. A ticket only exists on the node that allocated it, so in a multi-node deployment the other peer must dial THAT node's relay, not its own signaling endpoint's host (empty = derive from the signaling endpoint, single-node legacy). The bump keeps pre-v14 peers from the new field layout; bincode is not tolerant of struct widening.

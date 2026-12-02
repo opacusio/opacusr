@@ -7,16 +7,27 @@
 //! * allocate tickets and pair connections for the TCP relay fallback.
 //!
 //! Two listeners: WebSocket `/signal` (axum) and a raw TCP relay port.
+//! A third route (`/node`) serves the optional node-to-node mesh, and a
+//! fourth (`/nodes`) lists the live cluster (M3 Server v2: multi-node
+//! signaling over a shared directory — [`directory`] — with
+//! [`node`] forwarding signaling between the nodes).
 //!
 //! Hardening: per-IP rate limits on new signaling connections and `/turn`
 //! requests, a cap on concurrently registered peers, caps on outstanding
 //! relay tickets, and time-limited TURN credential minting (coturn REST
 //! API).
 
+pub mod directory;
+pub mod node;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use directory::{Home, SharedDirectory};
+use node::NodeMesh;
+use serde::{Deserialize, Serialize};
 
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, State};
@@ -38,6 +49,7 @@ use opacusr_proto::{PeerId, Platform};
 
 pub mod metrics;
 
+pub use directory::NodeInfo;
 pub use metrics::{CountingReader, Metrics};
 
 pub const HEARTBEAT_SECS: u16 = 15;
@@ -56,7 +68,7 @@ pub const MAX_RELAY_TICKETS_PER_PEER: usize = 8;
 pub const MAX_RELAY_TICKETS: usize = 4096;
 
 /// Everything the registry knows about an online peer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub platform: Platform,
     pub display_name: String,
@@ -265,6 +277,13 @@ impl Registry {
                 .retain(|_, id| peers.contains_key(id));
         }
         stale
+    }
+
+    /// Whether the peer currently holds a LOCAL socket on this node
+    /// (the fast path of multi-node routing — the live registry is the
+    /// truth for this node's peers).
+    pub fn contains(&self, id: PeerId) -> bool {
+        self.peers.lock().unwrap().contains_key(&id)
     }
 
     pub fn len(&self) -> usize {
@@ -575,17 +594,71 @@ pub struct AppState {
     pub turn: Option<TurnConfig>,
     /// Prometheus counters/gauges, served on `GET /metrics`.
     pub metrics: Arc<Metrics>,
+    /// THIS node's directory identity (id, region, the URL other nodes
+    /// dial for mesh links, the advertised relay host).
+    pub node_info: NodeInfo,
+    /// Port clients are told to dial for this node's relay — an explicit
+    /// public override (OPACUSR_PUBLIC_RELAY host:port) or the local
+    /// listener port.
+    pub relay_ticket_port: u16,
+    /// Shared secret for the node mesh (`OPACUSR_NODE_SECRET`); `None`
+    /// disables the mesh both ways (inbound route 503, outbound dials
+    /// refused) — a plain single-node deployment never carries it.
+    pub node_secret: Option<String>,
+    /// Node-to-node link table + forwarding (see [`node::NodeMesh`]).
+    pub mesh: NodeMesh,
+    /// Configured peer-node URLs (`OPACUSR_NODES`) probed by the janitor
+    /// even before they appear in the directory.
+    pub mesh_urls: Vec<String>,
+    /// The shared peer directory (memory backend by default; Redis when
+    /// `OPACUSR_REDIS_URL` is set and the `store-redis` feature is on).
+    pub directory: SharedDirectory,
 }
 
 impl AppState {
-    /// Historical constructor: no rate limiting, no caps, no TURN minting
-    /// (existing tests and embedders rely on this).
+    /// Historical constructor: no rate limiting, no caps, no TURN minting,
+    /// single node with the in-memory directory (existing tests and
+    /// embedders rely on this).
     pub fn new(relay_port: u16) -> Self {
         Self::with_options(relay_port, Limits::permissive(), None)
     }
 
     /// Fully configured constructor (used by the binary).
     pub fn with_options(relay_port: u16, limits: Limits, turn: Option<TurnConfig>) -> Self {
+        Self::with_cluster(
+            relay_port,
+            limits,
+            turn,
+            // Single-node defaults: the directory is in-process, no mesh
+            // secret, no configured peers, no advertised relay host
+            // (clients derive it from their signaling endpoint — the
+            // pre-multi-node behavior, preserved byte for byte).
+            NodeInfo {
+                id: "single".into(),
+                region: "default".into(),
+                public_url: String::new(),
+                relay_host: String::new(),
+            },
+            relay_port,
+            None,
+            Vec::new(),
+            Arc::new(directory::MemoryDirectory::default()),
+        )
+    }
+
+    /// The cluster constructor: a real node identity, a shared directory
+    /// backend, the mesh secret and configured peer URLs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_cluster(
+        relay_port: u16,
+        limits: Limits,
+        turn: Option<TurnConfig>,
+        node_info: NodeInfo,
+        relay_ticket_port: u16,
+        node_secret: Option<String>,
+        mesh_urls: Vec<String>,
+        directory: SharedDirectory,
+    ) -> Self {
         let limiter = ConnLimiter::new(limits.rate_max, limits.rate_window);
         let metrics = Arc::new(Metrics::new());
         Self {
@@ -597,10 +670,17 @@ impl AppState {
             limiter,
             turn,
             metrics,
+            node_info,
+            relay_ticket_port,
+            node_secret,
+            mesh: NodeMesh::new(),
+            mesh_urls,
+            directory,
         }
     }
 
-    /// Periodic cleanup task (peers + relay slots + limiter buckets).
+    /// Periodic cleanup task (peers + relay slots + limiter buckets +
+    /// the directory's self-announcement refresh).
     pub fn spawn_janitor(state: Arc<Self>) {
         tokio::spawn(async move {
             loop {
@@ -608,6 +688,17 @@ impl AppState {
                 let stale = state.registry.prune();
                 state.relay.prune();
                 state.limiter.prune();
+                // Keep THIS node's directory entry alive (TTL-renewed;
+                // a crashed node's entry expires instead of pinning
+                // routing to a dead address) and drop expired entries.
+                if let Err(e) = state
+                    .directory
+                    .upsert_node(&state.node_info, PEER_TTL)
+                    .await
+                {
+                    tracing::warn!(target: "opacusr", "directory node refresh failed: {e}");
+                }
+                state.directory.prune().await;
                 if !stale.is_empty() {
                     tracing::info!(target: "opacusr", "pruned {} stale peers", stale.len());
                     // The janitor removed registry entries whose sockets
@@ -617,6 +708,17 @@ impl AppState {
                         .metrics
                         .peers
                         .fetch_sub(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    // Their directory entries expire on their own TTL —
+                    // but the peer is GONE now, so drop them eagerly.
+                    for id in &stale {
+                        if let Err(e) = state
+                            .directory
+                            .drop_peer_if_owner(*id, &state.node_info.id)
+                            .await
+                        {
+                            tracing::debug!(target: "opacusr", "directory drop for {id}: {e}");
+                        }
+                    }
                 }
             }
         });
@@ -624,15 +726,65 @@ impl AppState {
 }
 
 /// HTTP router: `/signal` WebSocket, `/turn` credentials, `/health`,
-/// `/metrics` (Prometheus text format).
+/// `/metrics` (Prometheus text format), `/node` (mesh) and `/nodes`
+/// (cluster listing).
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/signal", get(signal_route))
         .route("/turn", get(turn_route))
         .route("/health", get(health))
         .route("/metrics", get(metrics_route))
+        .route("/node", get(node_route))
+        .route("/nodes", get(nodes_route))
         .fallback(unreachable)
         .with_state(state)
+}
+
+/// The live cluster as the shared directory sees it (`GET /nodes`):
+/// node ids, regions, mesh URLs and advertised relay hosts — the
+/// deployment-facing view for geo frontends and operators.
+#[derive(serde::Serialize)]
+struct NodesResponse {
+    nodes: Vec<NodeInfo>,
+}
+
+async fn nodes_route(State(state): State<Arc<AppState>>) -> Response {
+    let nodes = state.directory.nodes().await.unwrap_or_default();
+    Json(NodesResponse { nodes }).into_response()
+}
+
+/// The node-to-node mesh endpoint. Authenticated with the shared
+/// deployment secret (`OPACUSR_NODE_SECRET`) over a constant-time
+/// digest comparison; disabled entirely (503) when no secret is
+/// configured — a single-node deployment exposes nothing here.
+async fn node_route(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(secret) = state.node_secret.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node mesh disabled: set OPACUSR_NODE_SECRET",
+        )
+            .into_response();
+    };
+    let ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|presented| node::digest_eq(presented, &node::auth_digest(secret)));
+    if !ok {
+        tracing::warn!(target: "opacusr", "node mesh: rejected a connection with a bad secret");
+        state
+            .metrics
+            .node_forward_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (StatusCode::UNAUTHORIZED, "bad node secret").into_response();
+    }
+    ws.max_message_size(1 << 20)
+        .max_frame_size(1 << 20)
+        .on_upgrade(move |socket| node::accept_inbound(state, socket))
 }
 
 /// Prometheus text exposition of the server counters.
@@ -834,10 +986,22 @@ pub async fn serve(
             }
         }
     });
+    // Publish THIS node into the shared directory immediately (the
+    // janitor re-announces on the heartbeat cadence) — without this a
+    // freshly started node is invisible to the rest of the cluster for
+    // one janitor interval.
+    if let Err(e) = state
+        .directory
+        .upsert_node(&state.node_info, PEER_TTL)
+        .await
+    {
+        tracing::warn!(target: "opacusr", "directory node announce failed: {e}");
+    }
     AppState::spawn_janitor(state.clone());
+    node::spawn_mesh_connectors(state.clone());
     axum::serve(
         http,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        router(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
 }
@@ -926,6 +1090,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             .metrics
             .peers
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Publish the peer's home node in the shared directory so other
+        // nodes route to it. A directory failure never loses the LOCAL
+        // peer — it only means remote nodes cannot route here yet.
+        if let Err(e) = state
+            .directory
+            .upsert_peer(id, &state.node_info.id, PEER_TTL)
+            .await
+        {
+            tracing::warn!(target: "opacusr", "directory upsert for peer {id} failed: {e}");
+        }
         tracing::info!(target: "opacusr", "peer {id} registered ({}{}, agent={})",
             reg.platform.as_str(),
             if reg.unattended { ", unattended" } else { "" },
@@ -986,6 +1160,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             .metrics
             .peers
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        // Same guard for the directory: only the owning node's entry
+        // goes (a takeover on ANOTHER node must survive).
+        if let Err(e) = state
+            .directory
+            .drop_peer_if_owner(my_id, &state.node_info.id)
+            .await
+        {
+            tracing::warn!(target: "opacusr", "directory drop for peer {my_id} failed: {e}");
+        }
     }
     out_task.abort();
     tracing::info!(target: "opacusr", "peer {my_id} disconnected");
@@ -995,10 +1178,23 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 /// Handle one client → server signaling message.
 async fn dispatch(state: &Arc<AppState>, from: PeerId, from_info: &PeerInfo, msg: SignalMessage) {
     match msg {
-        SignalMessage::Heartbeat => state.registry.touch(from),
-        SignalMessage::RequestSession(RequestSession { peer, display_name }) => {
+        SignalMessage::Heartbeat => {
+            state.registry.touch(from);
+            // Refresh the peer's directory TTL — the entry lives exactly
+            // as long as the heartbeats keep coming (a crashed node
+            // cannot leave stale routing behind; the local registry
+            // prunes on the same cadence).
+            if let Err(e) = state
+                .directory
+                .upsert_peer(from, &state.node_info.id, PEER_TTL)
+                .await
+            {
+                tracing::debug!(target: "opacusr", "directory refresh for peer {from} failed: {e}");
+            }
+        }
+        SignalMessage::RequestSession(rs) => {
             // The viewer asks `peer` (a host) for a session.
-            if display_name.chars().count() > MAX_DISPLAY_NAME {
+            if rs.display_name.chars().count() > MAX_DISPLAY_NAME {
                 let _ = state.registry.send_to(
                     from,
                     SignalMessage::Error {
@@ -1007,20 +1203,17 @@ async fn dispatch(state: &Arc<AppState>, from: PeerId, from_info: &PeerInfo, msg
                 );
                 return;
             }
-            let incoming = SignalMessage::SessionIncoming(SessionIncoming {
+            route(
+                state,
                 from,
-                display_name,
-                platform: from_info.platform,
-            });
-            if let Err(e) = state.registry.send_to(peer, incoming) {
-                let _ = state.registry.send_to(
-                    from,
-                    SignalMessage::SessionFailed(SessionFailed { peer, reason: e }),
-                );
-            }
+                from_info,
+                rs.peer,
+                SignalMessage::RequestSession(rs),
+            )
+            .await;
         }
-        SignalMessage::PeerSend(PeerSend { to, payload }) => {
-            if payload.max_len() > MAX_PEER_PAYLOAD {
+        SignalMessage::PeerSend(ps) => {
+            if ps.payload.max_len() > MAX_PEER_PAYLOAD {
                 let _ = state.registry.send_to(
                     from,
                     SignalMessage::Error {
@@ -1029,23 +1222,22 @@ async fn dispatch(state: &Arc<AppState>, from: PeerId, from_info: &PeerInfo, msg
                 );
                 return;
             }
-            let fwd = SignalMessage::PeerRecv(PeerRecv { from, payload });
-            if let Err(e) = state.registry.send_to(to, fwd) {
-                let _ = state.registry.send_to(
-                    from,
-                    SignalMessage::Error {
-                        message: format!("peer send failed: {e}"),
-                    },
-                );
-            }
+            route(state, from, from_info, ps.to, SignalMessage::PeerSend(ps)).await;
         }
         SignalMessage::RelayAlloc(_) => match state.relay.alloc(from) {
             Some(ticket) => {
+                tracing::debug!(target: "opacusr", "relay ticket minted for peer {from}");
+                // The ticket is valid on THIS node only — its public
+                // relay address travels inside the ticket (multi-node:
+                // the other peer may sit on a different node and must
+                // dial HERE). Empty host = single-node legacy, clients
+                // derive the host from their signaling endpoint.
                 let _ = state.registry.send_to(
                     from,
                     SignalMessage::RelayTicket(RelayTicket {
                         ticket,
-                        port: state.relay_port,
+                        port: state.relay_ticket_port,
+                        host: state.node_info.relay_host.clone(),
                     }),
                 );
             }
@@ -1078,6 +1270,139 @@ async fn dispatch(state: &Arc<AppState>, from: PeerId, from_info: &PeerInfo, msg
                 },
             );
         }
+    }
+}
+
+/// Deliver a peer-addressed signaling message to ITS recipient: locally
+/// when the peer holds a socket on this node, otherwise through the
+/// node mesh to the peer's home node (shared directory lookup). The
+/// failure shape maps back per message kind — exactly as a pre-v2
+/// single-node server would have answered.
+async fn route(
+    state: &Arc<AppState>,
+    from: PeerId,
+    from_info: &PeerInfo,
+    to: PeerId,
+    msg: SignalMessage,
+) {
+    // Local first — the live registry is the truth for THIS node's
+    // sockets (a peer that just moved nodes still has a stale directory
+    // entry pointing at its old home; the local hit wins anyway).
+    let was_request = matches!(msg, SignalMessage::RequestSession(_));
+    if state.registry.contains(to) {
+        if let Err(reason) = deliver_local(state, from, from_info, msg, to).await {
+            report_failure(state, from, to, was_request, reason).await;
+        }
+        return;
+    }
+    let home = match state.directory.home_of(to).await {
+        Ok(h) => h,
+        Err(e) => {
+            // A down directory must not lie: the honest answer is the
+            // same as «peer offline» (the viewer's ladder handles it),
+            // never a silent drop.
+            tracing::warn!(target: "opacusr", "directory lookup for peer {to} failed: {e}");
+            report_failure(
+                state,
+                from,
+                to,
+                was_request,
+                format!("peer {to} is offline"),
+            )
+            .await;
+            return;
+        }
+    };
+    match home {
+        Home::Node(node) if !node.is_empty() && node != state.node_info.id => {
+            match node::forward(state, &node, to, from, msg, from_info.clone()).await {
+                Ok(()) => {}
+                Err(reason) => {
+                    state
+                        .metrics
+                        .node_forward_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    report_failure(state, from, to, was_request, reason).await;
+                }
+            }
+        }
+        // Unknown, expired, or claimed by THIS node without a local
+        // socket (stale entry) — offline is the honest verdict.
+        _ => {
+            report_failure(
+                state,
+                from,
+                to,
+                was_request,
+                format!("peer {to} is offline"),
+            )
+            .await;
+        }
+    }
+}
+
+/// The failure message shape per routed kind: a session request fails
+/// with `SessionFailed` (the viewer's ladder keys on it), everything
+/// else with a plain `Error`. The `was_request` flag carries the routed
+/// kind past the point where the message itself was moved.
+async fn report_failure(
+    state: &Arc<AppState>,
+    from: PeerId,
+    to: PeerId,
+    was_request: bool,
+    reason: String,
+) {
+    let fail = if was_request {
+        SignalMessage::SessionFailed(SessionFailed { peer: to, reason })
+    } else {
+        SignalMessage::Error {
+            message: format!("peer send failed: {reason}"),
+        }
+    };
+    let _ = state.registry.send_to(from, fail);
+}
+
+/// The DELIVERY half of routing, shared by the local path and the mesh:
+/// validate the message again (defense in depth — the mesh is
+/// node-to-node, but the rules are per-peer) and put it on the
+/// recipient's queue. `Err(reason)` travels back to the ORIGINAL
+/// sender, mapped by [`report_route_failure`].
+pub(crate) async fn deliver_local(
+    state: &Arc<AppState>,
+    from: PeerId,
+    from_info: &PeerInfo,
+    msg: SignalMessage,
+    expected_to: PeerId,
+) -> Result<(), String> {
+    match msg {
+        SignalMessage::RequestSession(RequestSession {
+            peer, display_name, ..
+        }) => {
+            if peer != expected_to {
+                return Err("routing mismatch".into());
+            }
+            if display_name.chars().count() > MAX_DISPLAY_NAME {
+                return Err("display name too long".into());
+            }
+            let incoming = SignalMessage::SessionIncoming(SessionIncoming {
+                from,
+                display_name,
+                platform: from_info.platform,
+            });
+            state.registry.send_to(peer, incoming)
+        }
+        SignalMessage::PeerSend(PeerSend { to, payload }) => {
+            if to != expected_to {
+                return Err("routing mismatch".into());
+            }
+            if payload.max_len() > MAX_PEER_PAYLOAD {
+                return Err("peer payload too large".into());
+            }
+            state
+                .registry
+                .send_to(to, SignalMessage::PeerRecv(PeerRecv { from, payload }))
+        }
+        _ => Err("that message is not routable across nodes".into()),
     }
 }
 

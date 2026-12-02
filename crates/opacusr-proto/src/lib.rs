@@ -76,7 +76,15 @@ pub use signal::*;
 /// discriminants of every earlier message stay stable; the version bump
 /// keeps pre-v12 peers (who could not decode the new variants) from
 /// ever receiving them.
-pub const PROTO_VERSION: u32 = 13;
+///
+/// v14 (0.19.0 WIP): `RelayTicket` and `PeerPayload::RelayUse` gained a
+/// trailing `host` string — the public address of the node that minted
+/// the relay ticket. Multi-node signaling: a ticket only exists on the
+/// node that allocated it, so the peer on the OTHER node must dial that
+/// node's relay, not its own signaling endpoint's host. The strict
+/// proto-version handshake keeps pre-v14 peers from receiving the new
+/// field layout (bincode is not tolerant of struct widening).
+pub const PROTO_VERSION: u32 = 14;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";

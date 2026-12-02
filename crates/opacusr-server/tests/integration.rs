@@ -155,6 +155,113 @@ async fn relay_pairs_two_connections() {
 }
 
 #[tokio::test]
+async fn relay_fallback_choreography_mints_on_the_host_side() {
+    let (port, relay_port) = start_server().await;
+    let (mut host, host_w) = client(port).await;
+    let (mut viewer, viewer_w) = client(port).await;
+
+    // The client-facing fallback choreography (proto v14): the VIEWER
+    // opens with the zero-ticket `RelayUse` («please allocate» — the
+    // ticket must be minted on the node that will serve the pipe), the
+    // HOST allocates on ITS node and echoes the minted ticket back.
+    // Single node: the advertised relay host is empty (clients derive
+    // it from their signaling endpoint).
+    viewer
+        .send(&SignalMessage::PeerSend(PeerSend {
+            to: host_w.id,
+            payload: PeerPayload::RelayUse {
+                ticket: [0u8; 16],
+                port: 0,
+                host: String::new(),
+            },
+        }))
+        .await
+        .unwrap();
+    match host.recv().await.unwrap() {
+        SignalMessage::PeerRecv(p) if p.from == viewer_w.id => match p.payload {
+            PeerPayload::RelayUse { ticket, port, host } => {
+                assert_eq!(ticket, [0u8; 16], "the request rides the zero ticket");
+                assert_eq!(port, 0);
+                assert!(host.is_empty());
+            }
+            other => panic!("expected the allocate request, got {other:?}"),
+        },
+        other => panic!("expected PeerRecv(RelayUse request), got {other:?}"),
+    }
+    host.send(&SignalMessage::RelayAlloc(
+        opacusr_proto::signal::RelayAlloc,
+    ))
+    .await
+    .unwrap();
+    let minted = match host.recv().await.unwrap() {
+        SignalMessage::RelayTicket(t) => t,
+        other => panic!("expected RelayTicket, got {other:?}"),
+    };
+    assert_ne!(minted.ticket, [0u8; 16]);
+    assert_eq!(minted.port, relay_port);
+    assert!(
+        minted.host.is_empty(),
+        "single-node legacy: no advertised host"
+    );
+    host.send(&SignalMessage::PeerSend(PeerSend {
+        to: viewer_w.id,
+        payload: PeerPayload::RelayUse {
+            ticket: minted.ticket,
+            port: minted.port,
+            host: minted.host.clone(),
+        },
+    }))
+    .await
+    .unwrap();
+    match viewer.recv().await.unwrap() {
+        SignalMessage::PeerRecv(p) if p.from == host_w.id => match p.payload {
+            PeerPayload::RelayUse { ticket, port, .. } => {
+                assert_eq!(
+                    ticket, minted.ticket,
+                    "the minted ticket reaches the viewer"
+                );
+                assert_eq!(port, relay_port);
+            }
+            other => panic!("expected the minted RelayUse echo, got {other:?}"),
+        },
+        other => panic!("expected PeerRecv(RelayUse echo), got {other:?}"),
+    }
+
+    // The minted ticket actually pairs the two raw legs on the relay.
+    let host_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", relay_port))
+            .await
+            .unwrap();
+        let mut preamble = Vec::with_capacity(17);
+        preamble.extend_from_slice(&minted.ticket);
+        preamble.push(1u8); // host role
+        s.write_all(&preamble).await.unwrap();
+        s.write_all(b"host-hello").await.unwrap();
+        let mut buf = [0u8; 11];
+        s.read_exact(&mut buf).await.unwrap();
+        buf
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let viewer_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", relay_port))
+            .await
+            .unwrap();
+        let mut preamble = Vec::with_capacity(17);
+        preamble.extend_from_slice(&minted.ticket);
+        preamble.push(0u8); // viewer role
+        s.write_all(&preamble).await.unwrap();
+        let mut buf = [0u8; 10]; // receives the host's "host-hello"
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(b"viewer-ping").await.unwrap();
+        buf
+    });
+    assert_eq!(&host_task.await.unwrap(), b"viewer-ping");
+    assert_eq!(&viewer_task.await.unwrap(), b"host-hello");
+}
+
+#[tokio::test]
 async fn registry_prune_keeps_fresh_peers() {
     let registry = opacusr_server::Registry::default();
     let (_id, _rx, gen) = registry

@@ -26,9 +26,20 @@ tracing-subscriber = { workspace = true }
 rand = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+bincode = { workspace = true }
 hmac = { workspace = true }
 sha1 = { workspace = true }
+sha2 = { workspace = true }
 base64 = { workspace = true }
+async-trait = { workspace = true }
+tokio-tungstenite = { workspace = true }
+# Shared-directory backend for multi-node deployments
+# (OPACUSR_REDIS_URL). Optional — the memory backend is the default.
+redis = { version = "0.27", optional = true, default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
+
+[features]
+store-redis = ["dep:redis"]
 
 [dev-dependencies]
 opacusr-transport = { workspace = true }

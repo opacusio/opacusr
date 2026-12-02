@@ -36,6 +36,15 @@ pub struct Metrics {
     pub turn_mints: AtomicU64,
     /// Requests refused by the per-IP limiter (all routes combined).
     pub rate_limited: AtomicU64,
+    /// Signaling messages ACCEPTED for delivery from the node mesh
+    /// (received `Forward`s that passed local validation).
+    pub node_forwards: AtomicU64,
+    /// Mesh routing that failed on either side of the hop: a forward we
+    /// could not deliver, an outbound forward that the remote node
+    /// rejected, and rejected inbound mesh auth attempts.
+    pub node_forward_errors: AtomicU64,
+    /// Currently established node-to-node links (gauge).
+    pub node_links: AtomicU64,
 }
 
 impl Metrics {
@@ -102,6 +111,22 @@ impl Metrics {
             c(&self.rate_limited),
             &mut out,
         );
+        counter(
+            "opacusr_node_forwards_total",
+            "Signaling messages accepted for delivery from the node mesh.",
+            c(&self.node_forwards),
+            &mut out,
+        );
+        counter(
+            "opacusr_node_forward_errors_total",
+            "Mesh routing failures (delivery refused or link unreachable).",
+            c(&self.node_forward_errors),
+            &mut out,
+        );
+        out.push_str(
+            "# HELP opacusr_node_links Active node-to-node mesh links.\n# TYPE opacusr_node_links gauge\n",
+        );
+        out.push_str(&format!("opacusr_node_links {}\n", c(&self.node_links)));
         out.push_str(
             "# HELP opacusr_build_info Build metadata; the value is always 1.\n\
              # TYPE opacusr_build_info gauge\n",

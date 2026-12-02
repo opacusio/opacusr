@@ -577,7 +577,7 @@ impl AgentService {
                                         }
                                     }
                                 }
-                                PeerPayload::RelayUse { ticket, port } => {
+                                PeerPayload::RelayUse { ticket, port, host } => {
                                     let decision = decisions
                                         .get(&from)
                                         .copied()
@@ -589,10 +589,12 @@ impl AgentService {
                                         Some(d) => {
                                             let view_only = d == SessionDecision::ViewOnly;
                                             self.start_relay_session(
+                                                &mut sig,
                                                 url,
                                                 from,
                                                 ticket,
                                                 port,
+                                                host,
                                                 view_only,
                                                 gate,
                                             )
@@ -729,19 +731,67 @@ impl AgentService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)] // the v14 relay choreography state + the session identity
     async fn start_relay_session(
         &self,
+        sig: &mut SignalingClient,
         url: &str,
         peer: opacusr_proto::PeerId,
         ticket: [u8; 16],
         port: u16,
+        host: String,
         view_only: bool,
         gate: &Arc<AuthGate>,
     ) -> anyhow::Result<()> {
-        // Connect to the relay endpoint on the same host as THIS
-        // signaling endpoint (fan-out: every endpoint carries its own
-        // relay). The relay is the proxied fallback path.
-        let host = relay_host_of(url)?;
+        // The zero ticket is the viewer's «please allocate» request:
+        // the HOST allocates on its own node (a relay ticket is only
+        // valid on the node that minted it) and echoes the minted
+        // ticket back in a fresh RelayUse — the viewer dials the
+        // advertised host, so a multi-node deployment pairs the peers
+        // on the host's node even when the viewer signaled elsewhere.
+        let (ticket, port, host) = if ticket == [0u8; 16] && port == 0 && host.is_empty() {
+            sig.send(&SignalMessage::RelayAlloc(
+                opacusr_proto::signal::RelayAlloc,
+            ))
+            .await?;
+            let relay_ticket = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    match sig.recv().await? {
+                        SignalMessage::RelayTicket(t) => return Ok(t),
+                        SignalMessage::Error { message } => {
+                            return Err(anyhow::anyhow!("relay ticket refused: {message}"))
+                        }
+                        _ => continue,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("relay ticket timed out"))??;
+            // Echo the minted ticket back so the viewer can dial the
+            // same relay.
+            sig.send(&SignalMessage::PeerSend(PeerSend {
+                to: peer,
+                payload: PeerPayload::RelayUse {
+                    ticket: relay_ticket.ticket,
+                    port: relay_ticket.port,
+                    host: relay_ticket.host.clone(),
+                },
+            }))
+            .await?;
+            (relay_ticket.ticket, relay_ticket.port, relay_ticket.host)
+        } else {
+            // A pre-negotiated RelayUse carrying a real ticket (the
+            // audited direct path): use it as-is.
+            (ticket, port, host)
+        };
+        // Connect to the relay endpoint: the advertised host when the
+        // node provides one, else the host of THIS signaling endpoint
+        // (fan-out: every endpoint carries its own relay).
+        let host = if host.is_empty() {
+            relay_host_of(url)?
+        } else {
+            host
+        };
         let proxy = proxy_for_endpoint(&self.cfg.proxy, url)?;
         let relay = opacusr_transport::relay::RelayTransport::connect_via(
             &format!("{host}:{port}"),

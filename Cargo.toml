@@ -39,6 +39,7 @@ opacusr-libp2p = { path = "crates/opacusr-libp2p" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "signal"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # 2.x wire format differs from 1.x (varint ints) — bumped PROTO_VERSION to 9
 # in the same batch; peers must be 0.11.1+ on both sides.
 bincode = { version = "2", features = ["serde"] }
