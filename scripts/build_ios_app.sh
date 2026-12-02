@@ -135,6 +135,10 @@ xcodebuild \
   -destination 'generic/platform=iOS' \
   -derivedDataPath target/ios-dd \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+  # Xcode 16+ splits Debug builds into a bootstrap executable plus a
+  # .debug.dylib — the static-lib symbols (and our entry-point sanity
+  # check) must live in the real binary, so keep the classic layout.
+  ENABLE_DEBUG_DYLIB=NO \
   build 2>&1 | tail -200
 
 APP_DIR="target/ios-dd/Build/Products/$XCODE_CONFIG-iphoneos/OpacusR.app"
