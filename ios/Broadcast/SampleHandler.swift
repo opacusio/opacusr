@@ -29,7 +29,7 @@ class SampleHandler: RPBroadcastSampleHandler {
     /// pump (the system may still deliver samples during teardown).
     private var running = false
 
-    override func broadcastStarted(_ setupInfo: [String: NSObject]?) {
+    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         let defaults = UserDefaults(suiteName: Self.appGroupSuite)
         guard let json = defaults?.string(forKey: Self.configKey),
               !json.isEmpty else {

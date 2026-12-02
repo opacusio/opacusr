@@ -210,7 +210,7 @@ jobs:
         # availability) and the error is visible directly instead of
         # buried in the xcodebuild wall of text.
         if: runner.os == 'macOS'
-        run: xcrun -sdk iphoneos swiftc -parse-as-library -typecheck -target arm64-apple-ios13.0 ios/Broadcast/SampleHandler.swift
+        run: xcrun -sdk iphoneos swiftc -parse-as-library -typecheck -target arm64-apple-ios13.0 -import-objc-header ios/Broadcast/broadcast.h ios/Broadcast/SampleHandler.swift
 
       - name: "iOS — build the Xcode app bundle (xcodegen + xcodebuild: app + broadcast extension)"
         # cargo check only type-checks; this step does the REAL link:
