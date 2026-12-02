@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Build the OpacusR iOS app shell: link libopacusr_ios.a into a real
-# Mach-O via the Xcode (swiftc) toolchain and package an UNSIGNED .ipa.
+# Build the OpacusR iOS app bundle: generate the Xcode project
+# (XcodeGen, ios/project.yml) and build it with xcodebuild — the app
+# target links libopacusr_ios.a (egui/wgpu viewer), the broadcast
+# upload extension links libopacusr_ios_broadcast.a (the ReplayKit
+# phone-as-host agent graph) — then package an UNSIGNED .ipa.
 #
 # This is the step `cargo check --target aarch64-apple-ios` cannot do:
-# it proves the whole static library actually LINKS (every symbol from
-# eframe/wgpu/winit/ring/... resolves against the iOS SDK frameworks).
+# it proves both static libraries actually LINK against the iOS SDK
+# (every symbol from eframe/wgpu/winit/ring/... resolves) and that the
+# Xcode project itself is coherent (plists, entitlements, the embedded
+# extension, the asset catalog).
 #
 # The IPA is NOT signed (no Apple Developer certificate in CI) — install
 # by self-signing with a free Personal Team in Xcode, or via AltStore /
@@ -12,20 +17,33 @@
 # stage and needs a paid Apple Developer account.
 #
 # Environment:
-#   PROFILE  cargo profile for libopacusr_ios.a (debug | release);
+#   PROFILE  cargo profile for the static libs (debug | release);
 #            default: debug (fast CI verification)
 #   VERSION  bundle marketing version; default: parsed from Cargo.toml
-#   OUT_DIR  working directory for the bundle; default: target/ios-shell
+#   OUT_DIR  working directory for intermediates; default: target/ios-shell
 #
-# Output: opacusr-<VERSION>-ios-unsigned.ipa in the repo root (plus the
-# unpacked OpacusR.app and Payload/ under OUT_DIR).
+# Requires on PATH: cargo (aarch64-apple-ios target), xcodegen
+# (brew install xcodegen), Xcode's xcodebuild.
+#
+# Output: opacusr-<VERSION>-ios-unsigned.ipa in the repo root (the
+# unpacked OpacusR.app lives under target/ios-dd/Build/Products/).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+REPO_ROOT=$(pwd)
 
 PROFILE="${PROFILE:-debug}"
 OUT_DIR="${OUT_DIR:-target/ios-shell}"
 VERSION="${VERSION:-}"
+
+case "$PROFILE" in
+  release) CARGO_EXTRA=(--release); XCODE_CONFIG=Release ;;
+  debug)   CARGO_EXTRA=();          XCODE_CONFIG=Debug ;;
+  *) echo "PROFILE must be debug or release (got: $PROFILE)"; exit 1 ;;
+esac
+# macOS ships bash 3.2 where an EMPTY array under `set -u` explodes on
+# "${CARGO_EXTRA[@]}" — expand via the classic guard instead.
+CARGO_EXTRA_EXPANDED=${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"}
 
 # 1. Version: env override, else the workspace version (release prep
 #    bumps Cargo.toml and the tag together, so this matches the tag).
@@ -34,89 +52,117 @@ if [ -z "$VERSION" ]; then
   test -n "$VERSION" || { echo "cannot parse version from Cargo.toml"; exit 1; }
 fi
 
-case "$PROFILE" in
-  release) EXTRA=(--release) ;;
-  debug) EXTRA=() ;;
-  *) echo "PROFILE must be debug or release (got: $PROFILE)"; exit 1 ;;
-esac
-# macOS ships bash 3.2 where an EMPTY array under `set -u` explodes on
-# "${EXTRA[@]}" — expand via the classic guard instead.
-EXTRA_EXPANDED=${EXTRA[@]+"${EXTRA[@]}"}
+command -v xcodegen >/dev/null 2>&1 || {
+  echo "xcodegen not found — install with: brew install xcodegen"; exit 1;
+}
 
-mkdir -p "$OUT_DIR"
-
-# 2. Compile the Rust static library AND capture the native link flags
+# 2. Compile BOTH static libraries AND capture their native link flags
 #    in one pass: rustc's `native-static-libs` printout is the canonical
 #    list of frameworks/libraries needed when linking a binary against
-#    libopacusr_ios.a (Metal, UIKit, Security, CoreGraphics, ...). Hand
-#    maintaining that list would rot with every wgpu/winit bump.
-echo "==> cargo rustc -p opacusr-ios ($PROFILE) + native-static-libs"
-cargo rustc --color=never -p opacusr-ios --target aarch64-apple-ios $EXTRA_EXPANDED \
-  -- --print native-static-libs >/dev/null 2>"$OUT_DIR/native-libs.log"
-NATIVE=$(sed -n 's/.*native-static-libs: //p' "$OUT_DIR/native-libs.log" |
-  # Belt and braces for ANSI color codes: even with --color=never the
-  # CI env (CARGO_TERM_COLOR=always) can re-enable them, and a stray
-  # ESC sequence becomes a phantom "<U+001B>" linker input. Strip all
-  # SGR sequences, then take the last line.
-  sed 's/\x1b\[[0-9;]*m//g' | tail -1 |
-  # iOS has no separate libm (it lives inside libSystem) — rustc's
-  # generic native-static-libs still emits `-lm`, which makes ld fail
-  # with "library 'm' not found". Duplicate -lSystem/-lc/-lobjc are
-  # harmless (ld only warns).
-  sed 's/-lm//g')
-test -n "$NATIVE" || { echo "could not capture native-static-libs"; cat "$OUT_DIR/native-libs.log"; exit 1; }
-echo "    native libs: $NATIVE"
-
-LIB="target/aarch64-apple-ios/$PROFILE/libopacusr_ios.a"
-test -f "$LIB" || { echo "missing $LIB"; exit 1; }
-
-# 3. Bundle skeleton.
-APP_DIR="$OUT_DIR/OpacusR.app"
-rm -rf "$APP_DIR" "$OUT_DIR/Payload"
-mkdir -p "$APP_DIR"
-sed "s/@VERSION@/$VERSION/g" ios/App/Info.plist.in > "$APP_DIR/Info.plist"
-plutil -lint "$APP_DIR/Info.plist"
-
-# 4. Compile Swift entry + link. -ObjC is cheap insurance: it forces the
-#    linker to pull ObjC metadata objects out of the static archive even
-#    when nothing references them by symbol (objc2 registers its classes
-#    at runtime, but the flag costs nothing and removes one failure
-#    mode). Native flags go LAST so the linker resolves our archive's
-#    dependencies against the frameworks left-to-right.
-echo "==> swiftc (arm64-apple-ios13.0) + link"
-# -parse-as-library: swiftc otherwise treats the single source file as
-# top-level script code and rejects @main ("'main' attribute cannot be
-# used in a module that contains top-level code").
-xcrun -sdk iphoneos swiftc \
-  -parse-as-library \
-  -target arm64-apple-ios13.0 -O \
-  -import-objc-header ios/App/bridging.h \
-  ios/App/AppDelegate.swift \
-  -L "target/aarch64-apple-ios/$PROFILE" \
-  -lopacusr_ios \
-  -Xlinker -ObjC \
-  $NATIVE \
-  -o "$APP_DIR/OpacusR"
-
-# 5. Sanity: the Mach-O must be arm64, dylib-linked against the iOS SDK
-#    and contain our entry symbol.
-file "$APP_DIR/OpacusR"
-otool -L "$APP_DIR/OpacusR" | head -8
-# nm via a FILE, not a pipe: a debug-profile binary carries hundreds of
-# thousands of symbols and `grep -q` closes the pipe early — nm dies
-# with SIGPIPE ("LLVM ERROR: IO failure") before it ever reaches the
-# sorted `_opacusr_*` region. Also -gU: global + defined only.
-nm -gU "$APP_DIR/OpacusR" > "$OUT_DIR/symbols.txt" 2>/dev/null || true
-grep -q "_opacusr_ios_run" "$OUT_DIR/symbols.txt" || {
-  echo "entry symbol _opacusr_ios_run missing from the linked binary"
-  exit 1
+#    each archive (Metal, UIKit, Security, CoreGraphics, ...) — that
+#    list goes verbatim into the generated xcconfig files, so it tracks
+#    every wgpu/winit/objc2 bump automatically.
+gen_lib() { # gen_lib <crate name> <archive name>
+  local crate="$1" archive="$2"
+  echo "==> cargo rustc -p $crate ($PROFILE) + native-static-libs"
+  cargo rustc --color=never -p "$crate" --target aarch64-apple-ios $CARGO_EXTRA_EXPANDED \
+    -- --print native-static-libs >/dev/null 2>"$OUT_DIR/$crate-native-libs.log"
+  local native
+  native=$(sed -n 's/.*native-static-libs: //p' "$OUT_DIR/$crate-native-libs.log" |
+    # Belt and braces for ANSI color codes: even with --color=never the
+    # CI env (CARGO_TERM_COLOR=always) can re-enable them, and a stray
+    # ESC sequence becomes a phantom linker input. Strip all SGR
+    # sequences, then take the last line.
+    sed 's/\x1b\[[0-9;]*m//g' | tail -1 |
+    # iOS has no separate libm (it lives inside libSystem) — rustc's
+    # generic native-static-libs still emits `-lm`, which makes ld fail
+    # with "library 'm' not found". Duplicate -lSystem/-lc/-lobjc are
+    # harmless (ld only warns).
+    sed 's/-lm//g')
+  test -n "$native" || { echo "could not capture native-static-libs for $crate"; cat "$OUT_DIR/$crate-native-libs.log"; exit 1; }
+  echo "    $archive: $native"
+  LIB_DIR="$REPO_ROOT/target/aarch64-apple-ios/$PROFILE"
+  test -f "$LIB_DIR/$archive" || { echo "missing $LIB_DIR/$archive"; exit 1; }
+  NATIVE="$native"
 }
-echo "    entry symbol _opacusr_ios_run: present"
 
-# 6. Package the unsigned IPA (Payload/<App>.app layout).
+mkdir -p "$OUT_DIR" ios/gen
+
+gen_lib opacusr-ios libopacusr_ios.a
+APP_NATIVE="$NATIVE"
+APP_ARCHIVE=libopacusr_ios.a
+gen_lib opacusr-ios-broadcast libopacusr_ios_broadcast.a
+EXT_NATIVE="$NATIVE"
+EXT_ARCHIVE=libopacusr_ios_broadcast.a
+
+# 3. Generated xcconfigs (the ONLY generated inputs of the project —
+#    everything else lives in the repo). Absolute library paths: the
+#    files are regenerated on every build, never committed.
+cat > ios/gen/native-app.xcconfig <<EOF
+// GENERATED by scripts/build_ios_app.sh — do not edit or commit.
+LIBRARY_SEARCH_PATHS = $(inherited) "$LIB_DIR"
+OTHER_LDFLAGS = $(inherited) -lopacusr_ios -ObjC $APP_NATIVE
+EOF
+
+cat > ios/gen/native-broadcast.xcconfig <<EOF
+// GENERATED by scripts/build_ios_app.sh — do not edit or commit.
+LIBRARY_SEARCH_PATHS = $(inherited) "$LIB_DIR"
+OTHER_LDFLAGS = $(inherited) -lopacusr_ios_broadcast $EXT_NATIVE -framework ReplayKit
+EOF
+
+# 4. Process the Info.plist templates (@VERSION@) into gen/ —
+#    INFOPLIST_FILE points there (ios/project.yml).
+sed "s/@VERSION@/$VERSION/g" ios/App/Info.plist.in > ios/gen/App-Info.plist
+sed "s/@VERSION@/$VERSION/g" ios/Broadcast/Info.plist.in > ios/gen/Broadcast-Info.plist
+plutil -lint ios/gen/App-Info.plist ios/gen/Broadcast-Info.plist
+
+# 5. Generate the Xcode project and build it (unsigned device build).
+#    The scheme builds BOTH targets; the app dependency embeds the
+#    broadcast extension (xcodegen creates the Embed App Extensions
+#    phase for app-extension dependencies).
+echo "==> xcodegen generate"
+(cd ios && xcodegen generate)
+
+echo "==> xcodebuild ($XCODE_CONFIG, iphoneos, unsigned)"
+xcodebuild \
+  -project ios/OpacusR.xcodeproj \
+  -scheme OpacusR \
+  -configuration "$XCODE_CONFIG" \
+  -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  -derivedDataPath target/ios-dd \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+  build 2>&1 | tail -25
+
+APP_DIR="target/ios-dd/Build/Products/$XCODE_CONFIG-iphoneos/OpacusR.app"
+test -d "$APP_DIR" || { echo "missing $APP_DIR — xcodebuild failed"; exit 1; }
+APPEX_DIR="$APP_DIR/PlugIns/OpacusRBroadcast.appex"
+test -d "$APPEX_DIR" || { echo "missing $APPEX_DIR — the broadcast extension was not embedded"; exit 1; }
+
+# 6. Sanity: both Mach-O binaries arm64 + iOS SDK + the entry symbols.
+file "$APP_DIR/OpacusR" "$APPEX_DIR/OpacusRBroadcast"
+otool -L "$APP_DIR/OpacusR" | head -8
+for pair in "OpacusR:_opacusr_ios_run" "OpacusRBroadcast:_opacusr_broadcast_start"; do
+  bin="${pair%%:*}"; sym="${pair##*:}"
+  binpath="$APP_DIR/$bin"
+  [ "$bin" = "OpacusRBroadcast" ] && binpath="$APPEX_DIR/$bin"
+  # nm via a FILE, not a pipe: a debug-profile binary carries hundreds
+  # of thousands of symbols and `grep -q` closes the pipe early — nm
+  # dies with SIGPIPE before it ever reaches the sorted region.
+  # -gU: global + defined only.
+  nm -gU "$binpath" > "$OUT_DIR/$bin-symbols.txt" 2>/dev/null || true
+  grep -q "$sym" "$OUT_DIR/$bin-symbols.txt" || {
+    echo "entry symbol $sym missing from $bin"; exit 1;
+  }
+  echo "    entry symbol $sym in $bin: present"
+done
+
+# 7. Package the unsigned IPA (Payload/<App>.app layout, extension
+#    already embedded inside the .app bundle).
+rm -rf "$OUT_DIR/Payload"
 mkdir -p "$OUT_DIR/Payload"
 cp -R "$APP_DIR" "$OUT_DIR/Payload/"
 ( cd "$OUT_DIR" && zip -rq "opacusr-${VERSION}-ios-unsigned.ipa" Payload )
 cp "$OUT_DIR/opacusr-${VERSION}-ios-unsigned.ipa" ./
 ls -la "opacusr-${VERSION}-ios-unsigned.ipa"
-echo "==> done: opacusr-${VERSION}-ios-unsigned.ipa (UNSIGNED)"
+echo "==> done: opacusr-${VERSION}-ios-unsigned.ipa (UNSIGNED, app + broadcast extension)"

@@ -40,6 +40,12 @@ pub mod wayland;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 pub mod wayland_layout;
 
+/// ReplayKit broadcast capture (iOS phone-as-host): the Swift upload
+/// extension pushes BGRA samples through the C FFI into the shared slot
+/// this module serves. Compiled on all platforms (same discipline as
+/// `android_projection.rs`); USED only where a broadcast is live.
+pub mod replaykit;
+
 /// Privacy mode v2 (Linux/X11): a dedicated Xvfb virtual display the
 /// remote session runs on while the physical screens stay untouched.
 #[cfg(all(target_os = "linux", feature = "x11"))]

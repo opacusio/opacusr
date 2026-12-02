@@ -6,6 +6,38 @@ SemVer-ish (breaking protocol changes bump the minor until 1.0).
 
 ## [Unreleased]
 
+### iOS: настоящий Xcode-бандл + трансляция экрана телефона (M4)
+
+- **Приложение стало настоящим Xcode-проектом** (XcodeGen,
+  `ios/project.yml`): CI собирает его xcodebuild'ом — таргет-приложение
+  `OpacusR` (viewer, egui/wgpu) плюс **Broadcast Upload Extension**
+  `OpacusRBroadcast` (телефон-хост), встроенная в бандл (`.appex`),
+  общий App Group, иконка 1024, entitlements, честная сборка IPA
+  (`scripts/build_ios_app.sh` переписан со swiftc-ручной сборки на
+  xcodegen + xcodebuild; артефакт тот же —
+  `opacusr-<версия>-ios-unsigned.ipa`). Две статик-библиотеки: экранная
+  `libopacusr_ios.a` и новая `libopacusr_ios_broadcast.a` — агент-граф
+  БЕЗ egui/wgpu (у upload-расширений жёсткий бюджет памяти).
+- **Телефон-хост через ReplayKit**: пользователь начинает трансляцию
+  экрана из Пункта управления и выбирает «OpacusR» — расширение в
+  СВОЁМ процессе читает настройки хоста из общего App-Group
+  `UserDefaults` (приложение зеркалирует их с Rust-стороны —
+  `opacusr_ios_host_config_json` — фоновым циклом каждые 5 с) и
+  запускает весь хост-сервис через C-FFI: регистрация на сервере,
+  пароль-гейт, сессия, JPEG-стрим через TCP-релей / LAN напрямую.
+  Кадры приходят из ReplayKit (BGRA-строки CMSampleBuffer) через новый
+  push-источник `opacusr-capture::replaykit` (swizzle в RGBA, учитывает
+  stride) в обычный пайплайн сессии; системный диалог трансляции и
+  есть согласие — зрители допускаются только в «только просмотр» (ввод
+  на iOS не внедряется — отдельный пункт roadmap). Аудио-сэмплы
+  игнорируются (агент на iOS собирается без аудио-фичи). Без настроек
+  (нет пароля/конфига) трансляция честно завершается с понятной
+  причиной, а не висит мёртвым потоком. +12 юнит-тестов (swizzle/
+  stride/геометрия push-источника, JSON-контракт BroadcastSpec и
+  построение AgentConfig); iOS-таргет докросс-чекается в CI
+  (`cargo check -p opacusr-ios-broadcast --target aarch64-apple-ios`),
+  сборка бандла — xcodebuild'ом в macos-леге.
+
 ### Несколько зрителей на одном хосте: политики количества (M3 multi-viewer)
 
 - **Политика `viewers` в agent.toml** — сколько одновременных сессий

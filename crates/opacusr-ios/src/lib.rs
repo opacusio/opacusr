@@ -42,6 +42,55 @@ mod ios {
         std::env::temp_dir().join("opacusr")
     }
 
+    /// JSON snapshot of the host settings the ReplayKit upload extension
+    /// needs — the [`opacusr_ios_broadcast::config::BroadcastSpec`]
+    /// contract serialized from the SAME `agent.toml` the egui UI edits.
+    ///
+    /// The extension process cannot read this app container's files, so
+    /// the Swift shell polls this (a background mirror loop in
+    /// `AppDelegate.swift`, every few seconds) and writes the string
+    /// into the shared App-Group `UserDefaults`; the extension reads it
+    /// at `broadcastStarted` and hands it to
+    /// `opacusr_broadcast_start`.
+    ///
+    /// The returned pointer points into a static buffer and is valid
+    /// until the NEXT call of this function from any thread — copy it
+    /// immediately (Swift `String(cString:)`). `null` = serialization
+    /// failed (never happens for these ASCII-safe fields in practice).
+    #[no_mangle]
+    pub extern "C" fn opacusr_ios_host_config_json() -> *const std::os::raw::c_char {
+        use std::ffi::CString;
+        use std::sync::Mutex;
+
+        static BUF: Mutex<Option<CString>> = Mutex::new(None);
+
+        let cfg = opacusr_agent::config::AgentConfig::load();
+        let spec = opacusr_ios_broadcast::config::BroadcastSpec {
+            server_url: cfg.server_url.clone(),
+            name: cfg.name.clone(),
+            password: cfg.effective_password().unwrap_or_default(),
+            fps: Some(cfg.fps),
+            jpeg_quality: Some(cfg.jpeg_quality),
+            scale_percent: Some(cfg.scale_percent),
+            codec: Some(cfg.codec.clone()),
+            adaptive_quality: Some(cfg.adaptive_quality),
+            incremental_encode: Some(cfg.incremental_encode),
+            allow_lan: Some(cfg.allow_lan),
+        };
+        let cstring = spec.to_json().ok().and_then(|s| CString::new(s).ok());
+        let ptr = match &cstring {
+            Some(c) => c.as_ptr(),
+            None => std::ptr::null(),
+        };
+        if let Ok(mut guard) = BUF.lock() {
+            // The buffer swap happens AFTER the pointer was computed so a
+            // same-thread reader always sees the returned string alive;
+            // cross-thread callers follow the copy-immediately contract.
+            *guard = cstring;
+        }
+        ptr
+    }
+
     /// UIKit entry point for the (future) Xcode shell: call from the
     /// app delegate's `didFinishLaunchingWithOptions` ON the main
     /// thread — winit's iOS event loop takes over from there and this
@@ -81,7 +130,7 @@ mod ios {
 }
 
 #[cfg(target_os = "ios")]
-pub use ios::{opacusr_ios_run, state_dir};
+pub use ios::{opacusr_ios_host_config_json, opacusr_ios_run, state_dir};
 
 #[cfg(all(test, target_os = "ios"))]
 mod tests {

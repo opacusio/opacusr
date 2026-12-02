@@ -58,7 +58,7 @@ Design in [serverless.md](serverless.md); goal: a working connection with **0 �
 ## M4 — Mobile & embed
 
 - **Android**: MediaProjection capture, touch-input mapping, FFI bindings for `SessionClient`, published APKs; remote input (accessibility gestures + IME keyboard for real text/keys).
-- **iOS**: ReplayKit broadcast capture, input bridging where iOS allows, TestFlight builds. *(In progress: the full viewer dependency graph — transport/codec/client/agent/app — compiles for `aarch64-apple-ios` with WebRTC cfg-gated off (TCP relay / LAN direct); `opacusr-ios` static shell exposes `opacusr_ios_run()`; next: the Xcode app bundle, then ReplayKit capture.)*
+- **iOS**: ReplayKit broadcast capture, input bridging where iOS allows, TestFlight builds. *(In progress: the Xcode app bundle ships — a real XcodeGen project (`ios/project.yml`, CI builds it with xcodebuild into an unsigned IPA) with the viewer app (`OpacusR`) and the ReplayKit broadcast upload extension (`OpacusRBroadcast`): the phone hosts from Control Center — the extension runs the whole agent session in-process, ReplayKit BGRA samples ride `opacusr-capture::replaykit` into the normal pipeline, viewers are admitted view-only, the app mirrors host settings into the shared App Group. Remaining: input bridging where iOS allows; TestFlight builds (needs a paid Apple Developer account — the project is already TestFlight-shaped).)*
 - **Remote keyboard/text input polish** for touch (soft keyboard over `TextInput`).
 
 ## Gap analysis (vs TeamViewer / AnyDesk)

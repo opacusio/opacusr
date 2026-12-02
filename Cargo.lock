@@ -5650,9 +5650,24 @@ version = "0.18.0"
 dependencies = [
  "eframe",
  "egui",
+ "opacusr-agent",
  "opacusr-app",
+ "opacusr-ios-broadcast",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "opacusr-ios-broadcast"
+version = "0.18.0"
+dependencies = [
+ "opacusr-agent",
+ "opacusr-capture",
+ "opacusr-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

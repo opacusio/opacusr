@@ -1,0 +1,88 @@
+# XcodeGen spec for the OpacusR iOS app bundle.
+#
+# Generates ios/OpacusR.xcodeproj (scripts/build_ios_app.sh runs
+# `xcodegen generate` before xcodebuild). Two targets:
+#
+# * OpacusR — the viewer app: the Rust static lib (libopacusr_ios.a,
+#   egui/wgpu stack) linked with the UIKit entry (App/AppDelegate.swift).
+#   Embeds the broadcast extension.
+# * OpacusRBroadcast — the ReplayKit broadcast upload extension
+#   (phone-as-host): links libopacusr_ios_broadcast.a (the agent graph —
+#   signaling, TCP relay, encoding; NO egui/wgpu: upload extensions live
+#   under a tight memory budget) and runs the host session when the user
+#   starts a screen broadcast from Control Center.
+#
+# The per-target link flags (library search paths + native-static-libs
+# lists captured from rustc) are GENERATED into gen/*.xcconfig by the
+# build script — they must track every wgpu/winit/objc2 bump, so they
+# are never hand-maintained. Everything else (bundle ids, plists,
+# entitlements, the icon) lives here in the repo.
+#
+# Signing: unsigned by default (CODE_SIGNING_ALLOWED=NO — CI has no
+# Apple Developer certificate). For a signed TestFlight build set
+# DEVELOPMENT_TEAM + CODE_SIGN_IDENTITY and re-enable signing; the
+# entitlements files (shared App Group) are already referenced.
+name: OpacusR
+
+options:
+  bundleIdPrefix: io.opacusr
+  deploymentTarget:
+    iOS: "13.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    SDKROOT: iphoneos
+    TARGETED_DEVICE_FAMILY: "1,2"
+    # Unsigned device build (the CI pipeline has no signing identity);
+    # see the header comment for the signed path.
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  OpacusR:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.opacusr.app
+        PRODUCT_NAME: OpacusR
+        INFOPLIST_FILE: gen/App-Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: App/bridging.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: entitlements/app.entitlements
+    configFiles:
+      Debug: gen/native-app.xcconfig
+      Release: gen/native-app.xcconfig
+    dependencies:
+      - target: OpacusRBroadcast
+
+  OpacusRBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Broadcast
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.opacusr.app.broadcast
+        PRODUCT_NAME: OpacusRBroadcast
+        INFOPLIST_FILE: gen/Broadcast-Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Broadcast/broadcast.h
+        CODE_SIGN_ENTITLEMENTS: entitlements/broadcast.entitlements
+    configFiles:
+      Debug: gen/native-broadcast.xcconfig
+      Release: gen/native-broadcast.xcconfig
+
+schemes:
+  OpacusR:
+    build:
+      targets:
+        OpacusR: all
+        OpacusRBroadcast: all
+    run:
+      config: Debug

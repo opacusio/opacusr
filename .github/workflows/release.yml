@@ -293,7 +293,7 @@ jobs:
           path: opacusr-*-android-arm64.apk
 
   ios:
-    name: iOS (unsigned IPA, viewer shell)
+    name: iOS (unsigned IPA, viewer + broadcast)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -307,13 +307,18 @@ jobs:
             ~/.cargo/git
             target
           key: ios-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install xcodegen
+        # ios/project.yml is the source of truth for the Xcode project;
+        # xcodegen generates ios/OpacusR.xcodeproj at build time.
+        run: brew install xcodegen
       - name: Build unsigned IPA
-        # scripts/build_ios_app.sh: release-profile libopacusr_ios.a →
-        # swiftc (UIKit entry, native-static-libs framework list) →
-        # OpacusR.app → UNSIGNED opacusr-<ver>-ios-unsigned.ipa. No
-        # signing in CI (no Apple Developer certificate): users self-sign
-        # with a free Personal Team (Xcode / AltStore / Sideloadly) —
-        # see ios/README.md. TestFlight is the follow-up stage.
+        # scripts/build_ios_app.sh: release-profile libopacusr_ios.a +
+        # libopacusr_ios_broadcast.a → xcodegen → xcodebuild (app +
+        # ReplayKit broadcast upload extension, unsigned device build) →
+        # UNSIGNED opacusr-<ver>-ios-unsigned.ipa. No signing in CI (no
+        # Apple Developer certificate): users self-sign with a free
+        # Personal Team (Xcode / AltStore / Sideloadly) — see
+        # ios/README.md. TestFlight is the follow-up stage.
         env:
           PROFILE: release
         run: bash scripts/build_ios_app.sh

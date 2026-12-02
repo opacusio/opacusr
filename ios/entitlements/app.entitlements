@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Shared with the upload extension: the app mirrors the host
+         config into this App Group's UserDefaults (the extension
+         process cannot read the app container). Personal Teams cannot
+         use the io.opacusr group id — re-sign with your own bundle id
+         AND group (see ios/README.md). -->
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>group.io.opacusr.app</string>
+    </array>
+</dict>
+</plist>

@@ -171,7 +171,7 @@ jobs:
             /tmp/res.zip
           echo "Java shim + manifest OK"
 
-      - name: "iOS — cargo check (viewer graph: core, client without webrtc, agent, app, ios shell)"
+      - name: "iOS — cargo check (viewer graph: core, client without webrtc, agent, app, ios shell, broadcast host)"
         # The webrtc 0.14 → webrtc-util 0.12 → nix 0.26 chain references
         # libc::sockaddr_ctl — defined for macOS but NOT for iOS — so the
         # WebRTC module is cfg-gated off for iOS (opacusr-transport pulls
@@ -180,22 +180,42 @@ jobs:
         # LAN-direct wires instead). Checking `-p opacusr-ios` compiles
         # the whole viewer dependency graph — proto, crypto, transport,
         # codec, capture/input stubs, client, agent, egui app — for
-        # aarch64-apple-ios. Explicit `-p opacusr-client` / `-p
-        # opacusr-agent` would UNIFY their default features (audio) into
-        # the build and drag audiopus's vendored Opus (autoreconf) onto
-        # the iOS target — exactly what the mobile section of
-        # opacusr-app avoids by carrying default-features = false.
+        # aarch64-apple-ios; the ios shell pulls the broadcast host
+        # crate too (the ReplayKit FFI behind cfg(ios)). Explicit
+        # `-p opacusr-client` / `-p opacusr-agent` would UNIFY their
+        # default features (audio) into the build and drag audiopus's
+        # vendored Opus (autoreconf) onto the iOS target — exactly what
+        # the mobile section of opacusr-app avoids by carrying
+        # default-features = false.
         if: runner.os == 'macOS'
         run: cargo check -p opacusr-ios --target aarch64-apple-ios
 
-      - name: "iOS — build the app shell (link libopacusr_ios.a into a real Mach-O)"
+      - name: "iOS — cargo check the broadcast host lib (ReplayKit FFI)"
+        # The upload extension links its own staticlib WITHOUT the
+        # egui/wgpu viewer stack (upload extensions live under a tight
+        # memory budget) — it must be checked independently of the app
+        # shell so a viewer-side regression cannot mask it.
+        if: runner.os == 'macOS'
+        run: cargo check -p opacusr-ios-broadcast --target aarch64-apple-ios
+
+      - name: iOS — install xcodegen
+        # ios/project.yml is the source of truth for the Xcode project;
+        # xcodegen generates ios/OpacusR.xcodeproj at build time.
+        if: runner.os == 'macOS'
+        run: brew install xcodegen
+
+      - name: "iOS — build the Xcode app bundle (xcodegen + xcodebuild: app + broadcast extension)"
         # cargo check only type-checks; this step does the REAL link:
-        # swiftc compiles the UIKit entry (ios/App/AppDelegate.swift) and
-        # links libopacusr_ios.a using rustc's `native-static-libs` as the
-        # framework list, then packages the bundle as an unsigned IPA and
-        # verifies the arm64 Mach-O contains the `_opacusr_ios_run` entry
-        # symbol. Script details + self-signing notes: ios/README.md.
-        # Debug profile (fast); release.yml builds the release-profile IPA
-        # for tags with the same script.
+        # xcodegen generates ios/OpacusR.xcodeproj, xcodebuild builds the
+        # app target (swiftc compiles the UIKit entry, links
+        # libopacusr_ios.a via the captured native-static-libs) AND the
+        # ReplayKit broadcast upload extension (links
+        # libopacusr_ios_broadcast.a), embedding the .appex in the bundle.
+        # Then the bundle is packaged as an unsigned IPA and both Mach-Os
+        # are verified (arm64, iOS SDK, the `_opacusr_ios_run` /
+        # `_opacusr_broadcast_start` entry symbols). Script details +
+        # self-signing notes: ios/README.md. Debug profile (fast);
+        # release.yml builds the release-profile IPA for tags with the
+        # same script.
         if: runner.os == 'macOS'
         run: bash scripts/build_ios_app.sh

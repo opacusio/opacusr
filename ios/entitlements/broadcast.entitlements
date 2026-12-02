@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Shared with the app: the host config the Rust service starts
+         from is mirrored here by the app process. Same Personal-Teams
+         caveat as the app entitlement. -->
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>group.io.opacusr.app</string>
+    </array>
+</dict>
+</plist>

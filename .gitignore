@@ -25,3 +25,10 @@ Thumbs.db
 # ...except the virtual-printer helper embedded into the agent binary
 # (include_str! — a fresh clone without it does not compile)
 !crates/opacusr-agent/src/printer/*.ps1
+
+# iOS: generated at build time by scripts/build_ios_app.sh
+# (xcodegen → ios/OpacusR.xcodeproj; xcconfigs + plists → ios/gen/)
+ios/gen/
+ios/OpacusR.xcodeproj/
+target/ios-shell/
+target/ios-dd/

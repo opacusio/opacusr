@@ -18,6 +18,14 @@ crate-type = ["staticlib"]
 
 [target.'cfg(target_os = "ios")'.dependencies]
 opacusr-app = { workspace = true }
+# Direct dep for AgentConfig::load (the host-config mirror FFI reads the
+# same agent.toml the UI edits). The workspace entry carries
+# default-features = false — audio stays off on iOS.
+opacusr-agent = { workspace = true }
+# The BroadcastSpec JSON contract the app shell mirrors into the shared
+# App-Group UserDefaults for the upload extension process (the extension
+# cannot read this app container's files).
+opacusr-ios-broadcast = { workspace = true }
 # wgpu renderer (Metal): glutin — the glow backend — has no iOS support
 # and aborts compilation there, so the iOS eframe set deliberately
 # replaces glow with wgpu (the workspace eframe entry carries

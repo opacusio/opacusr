@@ -1249,9 +1249,17 @@ impl AgentService {
             // not live yet, pop the system consent dialog and wait for the
             // user to approve (the PC viewer sits in «Ожидание первого
             // кадра» meanwhile); deny → honest close instead of a hang.
+            // iOS is the ReplayKit sibling: the broadcast upload extension
+            // feeds frames through the C FFI (opacusr-capture::replaykit),
+            // so a live broadcast IS the consent — the backend is handed
+            // out only while one is active, otherwise the platform stub
+            // below closes the session with the honest «no capture
+            // backend» message.
             let capture: Box<dyn ScreenCapture> = if demo {
                 Box::new(opacusr_capture::test::TestSource::new(1280, 720))
             } else if let Some(c) = privacy_capture {
+                c
+            } else if let Some(c) = opacusr_capture::replaykit::maybe_backend() {
                 c
             } else {
                 match android_capture_or_request(&spawn_events, &capture_backend).await {

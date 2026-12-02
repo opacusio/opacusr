@@ -13,6 +13,9 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>13.0</string>
+    <!-- Standard crypto primitives only (TLS + E2E via ring/X25519/AES-GCM)
+         — exempt from French/China encryption declarations. -->
+    <key>ITSAppUsesNonExemptEncryption</key><false/>
     <!-- Empty dict = full-screen launch layout (no storyboard needed;
          winit owns the only window anyway). -->
     <key>UILaunchScreen</key><dict/>
