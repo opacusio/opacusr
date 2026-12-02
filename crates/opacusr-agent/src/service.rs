@@ -344,11 +344,17 @@ impl AgentService {
         }
         let http = http.expect("loop exits with both sockets bound");
         let relay = relay.expect("loop exits with both sockets bound");
-        let state = Arc::new(AppState::with_options(
-            relay_port,
-            Limits::from_env(),
-            TurnConfig::from_env(),
-        ));
+        let state = Arc::new(
+            AppState::with_options(relay_port, Limits::from_env(), TurnConfig::from_env())
+                // The admin dashboard's snapshot guard (M3): the same env
+                // the standalone server takes. Unset = open, like /metrics.
+                .with_admin_token(
+                    std::env::var("OPACUSR_ADMIN_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                ),
+        );
         // Built-in wss:// for the embedded listener (M3 TLS): the same
         // env pair the standalone server takes. ACME stays out of the
         // agent on purpose (the issuance lives in opacusr-server).

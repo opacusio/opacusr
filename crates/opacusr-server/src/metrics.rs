@@ -145,11 +145,29 @@ impl Metrics {
 pub struct CountingReader<R> {
     inner: R,
     total: Arc<AtomicU64>,
+    /// Optional second counter bumped with the same reads — the
+    /// per-pipe direction bytes on the admin dashboard
+    /// (`GET /admin/snapshot`).
+    extra: Option<Arc<AtomicU64>>,
 }
 
 impl<R> CountingReader<R> {
     pub fn new(inner: R, total: Arc<AtomicU64>) -> Self {
-        Self { inner, total }
+        Self {
+            inner,
+            total,
+            extra: None,
+        }
+    }
+
+    /// Like [`CountingReader::new`], but every read also lands in
+    /// `extra` (a per-pipe direction counter).
+    pub fn with_extra(inner: R, total: Arc<AtomicU64>, extra: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            total,
+            extra: Some(extra),
+        }
     }
 }
 
@@ -166,6 +184,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
             let read = buf.filled().len() - before;
             if read > 0 {
                 this.total.fetch_add(read as u64, Ordering::Relaxed);
+                if let Some(extra) = &this.extra {
+                    extra.fetch_add(read as u64, Ordering::Relaxed);
+                }
             }
         }
         polled
@@ -215,5 +236,21 @@ mod tests {
             .unwrap();
         assert_eq!(sink.len(), 50_000);
         assert_eq!(total.load(Ordering::Relaxed), 50_000);
+    }
+
+    #[tokio::test]
+    async fn counting_reader_with_extra_bumps_both_counters() {
+        let total = Arc::new(AtomicU64::new(0));
+        let extra = Arc::new(AtomicU64::new(0));
+        let data = vec![9u8; 10_000];
+        let mut reader = CountingReader::with_extra(&data[..], total.clone(), extra.clone());
+        let mut buf = tokio::io::BufReader::new(&mut reader);
+        let mut sink = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut buf, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(sink.len(), 10_000);
+        assert_eq!(total.load(Ordering::Relaxed), 10_000);
+        assert_eq!(extra.load(Ordering::Relaxed), 10_000);
     }
 }

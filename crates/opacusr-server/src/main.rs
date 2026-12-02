@@ -183,6 +183,18 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("turn credentials: disabled (set OPACUSR_TURN_SECRET to enable GET /turn)")
         }
     }
+    let admin_token = std::env::var("OPACUSR_ADMIN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match &admin_token {
+        Some(_) => {
+            eprintln!("admin dashboard  : GET /admin (snapshot behind the configured token)")
+        }
+        None => eprintln!(
+            "admin dashboard  : GET /admin (open — set OPACUSR_ADMIN_TOKEN to guard the snapshot)"
+        ),
+    }
 
     // ---- multi-node configuration (M3 Server v2) ----
     let mesh_urls: Vec<String> = std::env::var("OPACUSR_NODES")
@@ -311,16 +323,19 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("node mesh       : inbound disabled (no OPACUSR_NODE_SECRET)");
     }
 
-    let state = Arc::new(AppState::with_cluster(
-        cli.relay_port,
-        limits,
-        turn,
-        node_info,
-        relay_ticket_port,
-        node_secret,
-        mesh_urls,
-        directory,
-    ));
+    let state = Arc::new(
+        AppState::with_cluster(
+            cli.relay_port,
+            limits,
+            turn,
+            node_info,
+            relay_ticket_port,
+            node_secret,
+            mesh_urls,
+            directory,
+        )
+        .with_admin_token(admin_token),
+    );
     match tls_listener {
         Some(tls) => opacusr_server::serve_tls(relay, state, tls).await?,
         None => {

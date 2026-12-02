@@ -108,6 +108,17 @@ in front (`caddy reverse-proxy --from wss.example.org --to 127.0.0.1:8080`).
 Dry-run the issuance with `--acme-staging` first. See
 [serverless.md](docs/serverless.md) §8.
 
+**Admin dashboard** (`GET /admin`): a self-contained operator page — peers
+online (id, name, platform, agent/viewer, heartbeat freshness, connection
+age), live relay pipes with per-direction byte rates, unpaired tickets and
+the Prometheus counters as cards, refreshed every 2 s. Session payloads
+stay invisible (they are E2E-encrypted and never touch the server). The
+snapshot is open like `/metrics` until you set
+`export OPACUSR_ADMIN_TOKEN=$(openssl rand -hex 16)` — then the page asks
+for the token once (kept in the browser) and sends it as a bearer header.
+The agent's embedded listener serves the same dashboard and reads the same
+env. See [serverless.md](docs/serverless.md) §9.
+
 ### 2. Host side (the machine to be controlled)
 
 ```bash

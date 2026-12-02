@@ -311,3 +311,49 @@ issuance mode (fresh/cached) and the challenge server address.
 > the cache (`crates/opacusr-server/tests/acme_pebble.rs`); the TLS
 > listener itself is covered by a self-signed `wss://` Register →
 > Welcome loopback roundtrip plus the plain-HTTP-must-fail check.
+
+## 9. Admin dashboard (`GET /admin`): live sessions & relay at a glance
+
+The server ships a self-contained operator page — no assets, no build
+step, inline CSS/JS (data-free shell; the browser fetches
+`GET /admin/snapshot`, a JSON projection of the signaling facts the
+server already holds, every 2 s):
+
+- **Peers online** — id, self-reported name, platform, agent/viewer,
+  unattended flag, heartbeat freshness, connection age;
+- **Live relay pipes** — per-direction byte counters with client-side
+  byte rates (the dashboard keys rate deltas on the pipe id);
+- **Unpaired relay tickets** — owner, age, which roles dialed in;
+- **Counters** — the Prometheus numbers as cards (WS upgrades,
+  registrations, tickets, pairs, bytes, TURN mints, rate-limit refusals,
+  mesh forwards/errors/links) plus node identity, region and uptime.
+
+Sessions themselves stay invisible on purpose — WebRTC payloads are
+E2E-encrypted and never touch the server; the dashboard shows SIGNALING
+facts only (who is registered, what flows through the relay fallback).
+
+```bash
+opacusr-server                          # dashboard open, like /metrics
+export OPACUSR_ADMIN_TOKEN=$(openssl rand -hex 16)
+opacusr-server                          # snapshot requires Authorization: Bearer <token>
+```
+
+- Without `OPACUSR_ADMIN_TOKEN` the snapshot is open — the same posture
+  `/metrics` has always had; the HTML shell itself carries no data in
+  either mode.
+- With the token set, the page prompts once (kept in localStorage) and
+  sends `Authorization: Bearer <token>`; the comparison is
+  constant-time (SHA-256 digests on both sides). The 2 s poll sits
+  inside the default per-IP limiter budget; snapshot requests count
+  toward it like `/turn`.
+- The agent's embedded listener (`signal_listen = true`) serves the same
+  dashboard on its own port and reads the same env pair.
+- Rendering is DOM-text only (`textContent`, never `innerHTML`) —
+  peer-supplied display names cannot inject markup into the page.
+
+> **Verified (v0.19.0 WIP):** `crates/opacusr-server/tests/admin_dashboard.rs`
+> covers the data-free shell, the token gate (401 without/with a wrong
+> token, 200 with the right one, open when unset) and a REAL relay pair
+> pumped through the hub while the snapshot is polled — the live pipe
+> surfaces with both byte counters above their thresholds and removes
+> itself once both sides close.

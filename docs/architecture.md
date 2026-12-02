@@ -101,7 +101,7 @@ webrtc-rs 0.14 has no *negotiated* channels, so the standard pattern is used: th
 
 `opacusr-server/src/lib.rs` runs two listeners:
 
-- **WebSocket (axum 0.8), port 8080** — `/signal` for peers, `/health` for monitoring, `/metrics` (Prometheus), `/node` for the node-to-node mesh and `/nodes` for the live cluster listing. Messages are bincode-encoded `SignalMessage`s: `Register` → `Welcome(peer_id)`; `RequestSession` → `SessionIncoming`; SDP/ICE are relayed opaquely inside `PeerPayload::WebrtcSdp/WebrtcIce`; `RelayUse` tells both sides to fall back to the relay.
+- **WebSocket (axum 0.8), port 8080** — `/signal` for peers, `/health` for monitoring, `/metrics` (Prometheus), `/admin` + `/admin/snapshot` for the operator dashboard (`admin.rs` — a data-free HTML shell over a JSON snapshot of the registry and relay hub, bearer token optional), `/node` for the node-to-node mesh and `/nodes` for the live cluster listing. Messages are bincode-encoded `SignalMessage`s: `Register` → `Welcome(peer_id)`; `RequestSession` → `SessionIncoming`; SDP/ICE are relayed opaquely inside `PeerPayload::WebrtcSdp/WebrtcIce`; `RelayUse` tells both sides to fall back to the relay.
 - **TCP relay, port 8081** — `RelayHub`, described above.
 
 The registry maps `PeerId → connection`, prunes hosts whose heartbeat has lapsed, and never touches session content.
@@ -148,5 +148,6 @@ adding nodes. `GET /nodes` exposes the live cluster with regions
 - Server integration tests (`crates/opacusr-server/tests/integration.rs`) — registry + relay behavior (incl. the full client-facing fallback choreography on one node).
 - Multi-node e2e (`crates/opacusr-server/tests/multinode.rs`) — TWO nodes over ONE shared in-process directory: mesh forwarding both ways, the relay ticket minted on the host's node with the advertised address, honest offline after the host leaves; `node_route_auth_and_disable` covers the mesh secret (401 / 503).
 - TLS (M3, `crates/opacusr-server/tests/tls_wss.rs`) — a self-signed `wss://` Register → Welcome roundtrip through the real `serve_tls` (rustls termination), plus the plain-HTTP-against-TLS-port-must-not-serve check; the ACME flow runs end-to-end against Pebble (`tests/acme_pebble.rs`, gated on `OPACUSR_TEST_PEBBLE_*` — compiles in CI, runs where the env points at a pebble binary).
+- Admin dashboard (M3, `crates/opacusr-server/tests/admin_dashboard.rs`) — the data-free HTML shell, the bearer-token gate (401 without/wrong, 200 right, open when unset) and a REAL relay pair held open while the snapshot is polled: the live pipe surfaces with both per-direction byte counts and removes itself once both sides close.
 - WebRTC loopback tests (`crates/opacusr-transport/tests/loopback.rs`) — real DTLS handshake in-process, 100 KiB chunks.
 - **E2E** (`crates/opacusr-agent/tests/full_session.rs`) — a viewer and a host in the same process over TCP: authentication, 5 real frames at 320×200, input injection through a `SharedInjector` test double, chat, a 129 KiB file upload verified by SHA-256, a PTY terminal session with an output marker, RTT measurement and clean disconnect.

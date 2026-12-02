@@ -19,6 +19,7 @@
 
 #[cfg(feature = "acme")]
 pub mod acme;
+pub mod admin;
 pub mod directory;
 pub mod node;
 pub mod tls;
@@ -52,6 +53,7 @@ use opacusr_proto::{PeerId, Platform};
 
 pub mod metrics;
 
+pub use admin::AdminSnapshot;
 pub use directory::NodeInfo;
 pub use metrics::{CountingReader, Metrics};
 
@@ -79,11 +81,26 @@ pub struct PeerInfo {
     pub unattended: bool,
 }
 
+/// One registered peer as the admin dashboard's peer table shows it
+/// (`GET /admin/snapshot`) — the listing the old `PeerHandle.info`
+/// dead-code comment promised.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegistryEntry {
+    pub id: PeerId,
+    pub info: PeerInfo,
+    /// Seconds since the last heartbeat/touch (freshness).
+    pub idle_secs: u64,
+    /// Seconds since THIS connection registered (a takeover resets it).
+    pub connected_secs: u64,
+}
+
 struct PeerHandle {
-    #[allow(dead_code)] // surfaced in an admin listing endpoint later
     info: PeerInfo,
     tx: mpsc::Sender<SignalMessage>,
     last_seen: Arc<std::sync::atomic::AtomicU64>,
+    /// Unix seconds when THIS connection registered (the admin
+    /// dashboard's connection-age column).
+    connected_at: u64,
     /// Connection generation: a STALE connection's unregister must not
     /// delete a takeover's fresh registration of the same id.
     gen: u64,
@@ -201,13 +218,15 @@ impl Registry {
             }
         };
         let (tx, rx) = mpsc::channel(PEER_QUEUE_DEPTH);
-        let last_seen = Arc::new(std::sync::atomic::AtomicU64::new(now()));
+        let t = now();
+        let last_seen = Arc::new(std::sync::atomic::AtomicU64::new(t));
         peers.insert(
             id,
             PeerHandle {
                 info,
                 tx,
                 last_seen,
+                connected_at: t,
                 gen,
                 fp: key_fp.map(String::from),
             },
@@ -289,6 +308,22 @@ impl Registry {
         self.peers.lock().unwrap().contains_key(&id)
     }
 
+    /// Snapshot of the live registry for the admin dashboard — ids,
+    /// self-reported info, heartbeat freshness, connection age.
+    pub fn entries(&self) -> Vec<RegistryEntry> {
+        let peers = self.peers.lock().unwrap();
+        let t = now();
+        peers
+            .iter()
+            .map(|(id, p)| RegistryEntry {
+                id: *id,
+                info: p.info.clone(),
+                idle_secs: t.saturating_sub(p.last_seen.load(std::sync::atomic::Ordering::Relaxed)),
+                connected_secs: t.saturating_sub(p.connected_at),
+            })
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.peers.lock().unwrap().len()
     }
@@ -305,9 +340,52 @@ struct RelaySlot {
     host: Option<TcpStream>,
 }
 
+/// A live relay pair, tracked for the admin dashboard: per-direction
+/// byte counters (the lifetime total rides the shared `relay_bytes`)
+/// and the moment both roles arrived. The entry removes itself from the
+/// hub once both copy directions have finished.
+pub struct LivePipe {
+    /// Monotonic id — the dashboard keys its per-pipe byte-rate deltas
+    /// on it across polls.
+    pub id: u64,
+    pub started: Instant,
+    /// Bytes viewer → host.
+    pub to_host: Arc<std::sync::atomic::AtomicU64>,
+    /// Bytes host → viewer.
+    pub to_viewer: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// One live relay pipe as the admin dashboard renders it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PipeInfo {
+    pub id: u64,
+    /// Seconds since the pair completed.
+    pub age_secs: u64,
+    pub to_host_bytes: u64,
+    pub to_viewer_bytes: u64,
+}
+
+/// One unpaired relay ticket as the admin dashboard renders it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotInfo {
+    /// Ticket owner (the peer that minted it via `RelayAlloc`).
+    pub owner: PeerId,
+    /// Seconds since the ticket was allocated.
+    pub age_secs: u64,
+    /// The viewer role already dialed in (relay role byte 0).
+    pub has_viewer: bool,
+    /// The host role already dialed in (relay role byte 1).
+    pub has_host: bool,
+}
+
 /// Ticket bookkeeping for the TCP relay fallback.
 pub struct RelayHub {
     slots: std::sync::Mutex<HashMap<[u8; 16], RelaySlot>>,
+    /// Live pipes (both roles arrived and piping) for the admin
+    /// dashboard; entries remove themselves when both directions die.
+    active: Arc<std::sync::Mutex<Vec<Arc<LivePipe>>>>,
+    /// Monotonic live-pipe id source.
+    pipe_counter: std::sync::atomic::AtomicU64,
     metrics: Arc<Metrics>,
 }
 
@@ -315,6 +393,8 @@ impl RelayHub {
     pub fn new(metrics: Arc<Metrics>) -> Self {
         Self {
             slots: std::sync::Mutex::new(HashMap::new()),
+            active: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pipe_counter: std::sync::atomic::AtomicU64::new(0),
             metrics,
         }
     }
@@ -407,30 +487,53 @@ impl RelayHub {
                 metrics
                     .pipes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Dashboard bookkeeping: one live-pipe record with
+                // per-direction byte counters; the lifetime total still
+                // rides the shared relay_bytes counter.
+                let pipe = Arc::new(LivePipe {
+                    id: self
+                        .pipe_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1,
+                    started: Instant::now(),
+                    to_host: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    to_viewer: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                });
+                self.active.lock().unwrap().push(pipe.clone());
                 let bytes_v = metrics.relay_bytes.clone();
                 let bytes_h = metrics.relay_bytes.clone();
+                // Direction counters cloned BEFORE the tasks: an
+                // `async move` closure referencing `pipe.<field>` would
+                // capture (and move) the whole Arc<LivePipe>.
+                let up_counter = pipe.to_host.clone();
+                let down_counter = pipe.to_viewer.clone();
                 let (mut a_rd, mut a_wr) = tokio::io::split(a);
                 let (mut b_rd, mut b_wr) = tokio::io::split(b);
                 let v2h = tokio::spawn(async move {
-                    let mut reader = CountingReader::new(&mut a_rd, bytes_v);
+                    // Viewer's read half: viewer → host bytes.
+                    let mut reader = CountingReader::with_extra(&mut a_rd, bytes_v, up_counter);
                     let _ = tokio::io::copy(&mut reader, &mut b_wr).await;
                     // Viewer gone: politely half-close toward the host.
                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut b_wr).await;
                 });
                 let h2v = tokio::spawn(async move {
-                    let mut reader = CountingReader::new(&mut b_rd, bytes_h);
+                    // Host's read half: host → viewer bytes.
+                    let mut reader = CountingReader::with_extra(&mut b_rd, bytes_h, down_counter);
                     let _ = tokio::io::copy(&mut reader, &mut a_wr).await;
                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut a_wr).await;
                 });
                 // The pipes gauge counts *pairs*, not directions: one
-                // task joins both copies and closes the gauge only when
-                // both directions are done.
+                // task joins both copies, closes the gauge and removes
+                // the dashboard record only when both directions are
+                // done.
+                let active = self.active.clone();
                 tokio::spawn(async move {
                     let _ = v2h.await;
                     let _ = h2v.await;
                     metrics
                         .pipes
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    active.lock().unwrap().retain(|p| !Arc::ptr_eq(p, &pipe));
                 });
             }
         }
@@ -441,6 +544,38 @@ impl RelayHub {
     pub fn prune(&self) {
         let mut slots = self.slots.lock().unwrap();
         slots.retain(|_, s| s.created.elapsed() < RELAY_SLOT_TTL);
+    }
+
+    /// Admin-dashboard view: live pipes with their per-direction byte
+    /// counters.
+    pub fn live_pipes(&self) -> Vec<PipeInfo> {
+        self.active
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| PipeInfo {
+                id: p.id,
+                age_secs: p.started.elapsed().as_secs(),
+                to_host_bytes: p.to_host.load(std::sync::atomic::Ordering::Relaxed),
+                to_viewer_bytes: p.to_viewer.load(std::sync::atomic::Ordering::Relaxed),
+            })
+            .collect()
+    }
+
+    /// Admin-dashboard view: unpaired tickets (age + which roles are
+    /// already present).
+    pub fn pending_slots(&self) -> Vec<SlotInfo> {
+        self.slots
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| SlotInfo {
+                owner: s.owner,
+                age_secs: s.created.elapsed().as_secs(),
+                has_viewer: s.viewer.is_some(),
+                has_host: s.host.is_some(),
+            })
+            .collect()
     }
 }
 
@@ -616,6 +751,14 @@ pub struct AppState {
     /// The shared peer directory (memory backend by default; Redis when
     /// `OPACUSR_REDIS_URL` is set and the `store-redis` feature is on).
     pub directory: SharedDirectory,
+    /// Optional bearer token guarding `GET /admin/snapshot`
+    /// (`OPACUSR_ADMIN_TOKEN`; the embedded agent listener reads the
+    /// same env). `None` = the dashboard is open, matching the
+    /// historical unauthenticated `/metrics` posture — the HTML page
+    /// itself carries no data either way.
+    pub admin_token: Option<String>,
+    /// Process start — the uptime the admin dashboard shows.
+    pub started: Instant,
 }
 
 impl AppState {
@@ -679,7 +822,17 @@ impl AppState {
             mesh: NodeMesh::new(),
             mesh_urls,
             directory,
+            admin_token: None,
+            started: Instant::now(),
         }
+    }
+
+    /// Builder: guard `GET /admin/snapshot` with a bearer token (the
+    /// binaries read `OPACUSR_ADMIN_TOKEN`). Call before wrapping the
+    /// state in an `Arc`.
+    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = token;
+        self
     }
 
     /// Periodic cleanup task (peers + relay slots + limiter buckets +
@@ -729,7 +882,8 @@ impl AppState {
 }
 
 /// HTTP router: `/signal` WebSocket, `/turn` credentials, `/health`,
-/// `/metrics` (Prometheus text format), `/node` (mesh) and `/nodes`
+/// `/metrics` (Prometheus text format), `/admin` + `/admin/snapshot`
+/// (the admin dashboard, see [`admin`]), `/node` (mesh) and `/nodes`
 /// (cluster listing).
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -737,6 +891,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/turn", get(turn_route))
         .route("/health", get(health))
         .route("/metrics", get(metrics_route))
+        .route("/admin", get(admin::admin_page))
+        .route("/admin/snapshot", get(admin::admin_snapshot))
         .route("/node", get(node_route))
         .route("/nodes", get(nodes_route))
         .fallback(unreachable)
@@ -821,7 +977,7 @@ async fn unreachable() -> &'static str {
 /// `ConnectInfo<SocketAddr>`), `None` when the router is driven without
 /// connection info (e.g. test setups) — such callers simply skip the
 /// per-IP limits.
-struct ClientAddr(Option<IpAddr>);
+pub(crate) struct ClientAddr(Option<IpAddr>);
 
 impl<S> FromRequestParts<S> for ClientAddr
 where
