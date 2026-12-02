@@ -67,6 +67,14 @@ targets:
     platform: iOS
     sources:
       - path: Broadcast
+    dependencies:
+      # The broadcast sample handler lives here (RCBroadcastSampleHandler):
+      # a proper sdk dependency keeps the framework in the link phase AND
+      # in the Swift explicit-modules map — importing it merely through a
+      # linker flag left the extension's Swift frontend with an empty
+      # module (the superclass resolved to "not NSObject" and every
+      # override failed).
+      - sdk: ReplayKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.opacusr.app.broadcast
