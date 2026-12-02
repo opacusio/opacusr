@@ -35,10 +35,8 @@
 //! mobile job. On non-iOS targets the exported C symbols just sit in
 //! the local staticlib, unused.
 
-pub mod config;
-
 mod entry {
-    use crate::config::BroadcastSpec;
+    use opacusr_agent::broadcast::BroadcastSpec;
     use opacusr_agent::service::{AgentEvent, AgentService, SessionDecision};
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int};
@@ -83,7 +81,7 @@ mod entry {
     }
 
     /// Start the broadcast host service. `config_json` is the mirrored
-    /// [`BroadcastSpec`] document (see `config.rs`). Returns one of the
+    /// [`BroadcastSpec`] document (opacusr-agent::broadcast). Returns one of the
     /// `ERR_*` codes; 0 = the service is registering (the first viewer
     /// connects through the normal session flow).
     ///

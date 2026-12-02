@@ -1,12 +1,20 @@
-//! The broadcast-host JSON contract — the wire format between the app
-//! shell and the ReplayKit upload extension.
+//! The broadcast-host JSON contract — the wire format between the iOS
+//! app shell and the ReplayKit upload extension.
+//!
+//! Lives in opacusr-agent (an rlib) instead of the broadcast staticlib
+//! for a hard technical reason: a `crate-type = ["staticlib"]`
+//! dependency cannot serve as an extern crate (the `.a` carries no
+//! rustc metadata), so BOTH static libs that need the contract —
+//! `libopacusr_ios.a` (the app shell serializes the mirrored config)
+//! and `libopacusr_ios_broadcast.a` (the extension parses it) — take
+//! it from this shared rlib instead of from each other.
 //!
 //! The app process mirrors its agent settings (`agent.toml`, edited in
 //! the egui UI) into the shared App-Group `UserDefaults` as ONE JSON
 //! string, serialized from [`BroadcastSpec`] by
 //! `opacusr_ios_host_config_json` (opacusr-ios). The extension process —
 //! which cannot see the app's file container — reads that string back
-//! and hands it to `opacusr_broadcast_start`, which parses it here and
+//! and hands it to `opacusr_broadcast_start`, which parses it and
 //! builds the [`AgentConfig`] the embedded service runs on.
 //!
 //! Every knob is `Option` with a fallback default, so an older app
@@ -14,11 +22,11 @@
 //! defaults only ever NARROW what the broadcast exposes (no password →
 //! the start refuses: a passwordless screen host must not go live).
 //!
-//! This module is deliberately NOT cfg-gated: desktop
+//! This module compiles on EVERY platform (no cfg gating): desktop
 //! `cargo test --workspace` exercises the parsing and the config
 //! construction, same discipline as the capture push-source.
 
-use opacusr_agent::config::AgentConfig;
+use crate::config::AgentConfig;
 use serde::{Deserialize, Serialize};
 
 /// Default broadcast codec: JPEG — the pure-Rust encoder keeps the

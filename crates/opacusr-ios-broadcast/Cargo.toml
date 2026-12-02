@@ -15,10 +15,10 @@ homepage.workspace = true
 # stack, which stays in the app target (opacusr-ios): broadcast upload
 # extensions live under a tight memory budget.
 #
-# All entry code is cfg-gated like opacusr-ios; the `config` module (the
-# JSON contract shared with the app shell's config mirror) compiles on
-# EVERY platform so desktop `cargo test --workspace` exercises the
-# parsing and the AgentConfig construction.
+# The FFI entry code compiles on EVERY platform (the android_projection
+# discipline: desktop clippy/test type-checks the iOS wiring); the
+# BroadcastSpec JSON contract comes from opacusr-agent (an rlib — a
+# staticlib dependency cannot serve as an extern crate).
 [lib]
 crate-type = ["staticlib"]
 
@@ -26,7 +26,5 @@ crate-type = ["staticlib"]
 opacusr-agent = { workspace = true }
 opacusr-capture = { workspace = true }
 opacusr-proto = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

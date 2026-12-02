@@ -5,6 +5,10 @@ pub mod adaptive;
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod beacon;
+/// The BroadcastSpec JSON contract shared between the iOS app shell and
+/// the ReplayKit upload extension (rlib, see the module docs for why it
+/// cannot live in the broadcast staticlib).
+pub mod broadcast;
 pub mod config;
 pub mod discovery;
 pub mod keychain;

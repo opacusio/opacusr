@@ -43,7 +43,7 @@ mod ios {
     }
 
     /// JSON snapshot of the host settings the ReplayKit upload extension
-    /// needs — the [`opacusr_ios_broadcast::config::BroadcastSpec`]
+    /// needs — the [`opacusr_agent::broadcast::BroadcastSpec`]
     /// contract serialized from the SAME `agent.toml` the egui UI edits.
     ///
     /// The extension process cannot read this app container's files, so
@@ -65,7 +65,7 @@ mod ios {
         static BUF: Mutex<Option<CString>> = Mutex::new(None);
 
         let cfg = opacusr_agent::config::AgentConfig::load();
-        let spec = opacusr_ios_broadcast::config::BroadcastSpec {
+        let spec = opacusr_agent::broadcast::BroadcastSpec {
             server_url: cfg.server_url.clone(),
             name: cfg.name.clone(),
             password: cfg.effective_password().unwrap_or_default(),
