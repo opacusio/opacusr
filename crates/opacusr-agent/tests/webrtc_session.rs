@@ -70,6 +70,7 @@ async fn full_session_over_webrtc_via_signaling() {
         unattended: true,
         my_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         mdns: None,
+        census: std::sync::Arc::default(),
     };
     tokio::spawn(svc.run(|_, _, _| SessionDecision::Full, shutdown_rx));
 

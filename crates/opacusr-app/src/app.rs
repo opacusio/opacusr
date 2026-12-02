@@ -1347,6 +1347,7 @@ impl App {
             unattended,
             my_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             mdns: None,
+            census: std::sync::Arc::default(),
         };
         self.rt.spawn(async move {
             let consent = move |id: PeerId, name: &str, _platform| -> SessionDecision {

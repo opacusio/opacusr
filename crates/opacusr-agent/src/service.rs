@@ -14,6 +14,7 @@ use opacusr_proto::message::{self, ByeReason, Message};
 use opacusr_proto::signal::PeerPayload;
 use opacusr_proto::signal::*;
 use opacusr_proto::Platform;
+use opacusr_transport::auth::host_handshake;
 use opacusr_transport::lockout::{AuthGate, AuthGateConfig};
 use opacusr_transport::secure::SecureSession;
 use opacusr_transport::signaling::SignalingClient;
@@ -30,7 +31,7 @@ use opacusr_transport::webrtc::{
     new_peer_connection, AnswerPending, IceServerConfig, WebRtcConfig,
 };
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, ViewerPolicy};
 use crate::session::{CodecChoice, HostEvent, SessionConfig, SessionHost};
 
 /// How long the meeting-code host (`run_meeting`) keeps waiting for the
@@ -64,6 +65,139 @@ impl From<crate::config::Permission> for SessionDecision {
             crate::config::Permission::ViewOnly => SessionDecision::ViewOnly,
             crate::config::Permission::Deny => SessionDecision::Reject,
         }
+    }
+}
+
+/// Policy verdict for a would-be viewer (the `viewers` config key —
+/// see [`crate::config::ViewerPolicy`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// Admit with the negotiated permission.
+    Admit,
+    /// Admit but FORCED view-only: the observation policy already has
+    /// an active controller, the extra viewer watches.
+    ForceViewOnly,
+    /// Refuse — the policy limit is exhausted; the string is the
+    /// viewer-facing reason (rides `PeerPayload::Reject` on the
+    /// signaling path and `SessionReject` after authentication).
+    Busy(String),
+}
+
+/// Live-session census backing the viewer-count policy. Slots are
+/// taken atomically at session spawn (`try_admit`) and released when
+/// the session task ends (`CensusSlot` drop guard), so two racing
+/// accept paths — fan-out signaling endpoints, LAN, a second request
+/// in flight — cannot both squeeze through a limit.
+#[derive(Default)]
+pub struct SessionCensus {
+    counts: std::sync::Mutex<CensusCounts>,
+}
+
+#[derive(Default)]
+struct CensusCounts {
+    total: usize,
+    /// Sessions currently holding full control (the observation policy
+    /// admits exactly one of them).
+    controllers: usize,
+}
+
+impl SessionCensus {
+    /// The verdict for a new viewer under `policy` against the CURRENT
+    /// counts, WITHOUT taking a slot — the early advisory check at
+    /// `SessionIncoming` that refuses busy hosts before any transport
+    /// negotiation.
+    pub fn classify(&self, policy: ViewerPolicy, wants_control: bool) -> Admission {
+        let counts = self.counts.lock().unwrap();
+        verdict_of(policy, counts.total, counts.controllers, wants_control)
+    }
+
+    /// The verdict + slot take, atomically. A non-`Busy` verdict bumps
+    /// the counters; the caller must hold the returned slot in the
+    /// session task (`CensusSlot`) so the release matches.
+    fn try_admit(&self, policy: ViewerPolicy, wants_control: bool) -> Admission {
+        let mut counts = self.counts.lock().unwrap();
+        let verdict = verdict_of(policy, counts.total, counts.controllers, wants_control);
+        match verdict {
+            Admission::Busy(_) => {}
+            Admission::ForceViewOnly => counts.total += 1,
+            Admission::Admit => {
+                counts.total += 1;
+                if wants_control {
+                    counts.controllers += 1;
+                }
+            }
+        }
+        verdict
+    }
+
+    /// Release a slot taken by [`try_admit`] (the guard's `Drop`).
+    /// Saturating — a double-release can never panic a session task.
+    fn release(&self, was_control: bool) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.total = counts.total.saturating_sub(1);
+        if was_control {
+            counts.controllers = counts.controllers.saturating_sub(1);
+        }
+    }
+
+    /// `(total, controllers)` — diagnostics and tests.
+    pub fn snapshot(&self) -> (usize, usize) {
+        let counts = self.counts.lock().unwrap();
+        (counts.total, counts.controllers)
+    }
+}
+
+/// The pure policy verdict — shared by `classify` (snapshot read) and
+/// `try_admit` (atomic take) so the two passes cannot drift.
+fn verdict_of(
+    policy: ViewerPolicy,
+    total: usize,
+    controllers: usize,
+    wants_control: bool,
+) -> Admission {
+    match policy {
+        ViewerPolicy::Single => {
+            if total >= 1 {
+                Admission::Busy("host is busy — one viewer at a time".into())
+            } else {
+                Admission::Admit
+            }
+        }
+        ViewerPolicy::Observe(cap) => {
+            // The total cap wins over the observer narrowing: a full
+            // house refuses everyone, controller or not.
+            if let Some(cap) = cap {
+                if total >= cap {
+                    return Admission::Busy(format!("viewer limit reached ({cap})"));
+                }
+            }
+            if wants_control && controllers >= 1 {
+                Admission::ForceViewOnly
+            } else {
+                Admission::Admit
+            }
+        }
+        ViewerPolicy::Multi(n) => {
+            if total >= n {
+                Admission::Busy(format!("viewer limit reached ({n})"))
+            } else {
+                Admission::Admit
+            }
+        }
+    }
+}
+
+/// Drop guard holding one census slot for the lifetime of a session
+/// task — every exit path (capture failure, transport error, clean
+/// bye) releases the slot when the task ends.
+struct CensusSlot {
+    census: Arc<SessionCensus>,
+    was_control: bool,
+}
+
+impl Drop for CensusSlot {
+    fn drop(&mut self) {
+        self.census.release(self.was_control);
     }
 }
 
@@ -109,6 +243,11 @@ pub struct AgentService {
     /// The primary endpoint loop calls `set_id` once its ID is known so
     /// viewers can resolve «connect by ID» straight onto this host.
     pub mdns: Option<Arc<crate::discovery::AdvertiseGuard>>,
+    /// Live-session census for the viewer-count policy (`viewers`).
+    /// Processes that serve ONE host over several services (the CLI's
+    /// signaling + LAN pair) share one census Arc, so the policy counts
+    /// sessions across both paths.
+    pub census: Arc<SessionCensus>,
 }
 
 impl AgentService {
@@ -200,6 +339,7 @@ impl AgentService {
                 unattended: self.unattended,
                 my_id: my_id.clone(),
                 mdns: mdns.clone(),
+                census: self.census.clone(),
             };
             let consent = consent.clone();
             let gate = gate.clone();
@@ -519,7 +659,7 @@ impl AgentService {
                             // Permission policy: ACL (+ default) applies in
                             // unattended mode; a human decides in attended
                             // mode. "Deny" always refuses.
-                            let decision = if self.unattended {
+                            let mut decision = if self.unattended {
                                 SessionDecision::from(self.cfg.permission_for(&incoming.display_name))
                             } else if !self.cfg.is_unattended() {
                                 let _ = self.events.send(AgentEvent::IncomingRequest {
@@ -538,19 +678,48 @@ impl AgentService {
                                 });
                                 consent(incoming.from, &incoming.display_name, incoming.platform)
                             };
-                            if decision == SessionDecision::Reject {
+                            // Viewer-count policy (`viewers`): the EARLY
+                            // advisory pass — refuse busy hosts before any
+                            // transport negotiation and narrow extra viewers
+                            // to view-only under the observation policy. The
+                            // census can still move before the transport
+                            // spawns (fan-out races), so the authoritative
+                            // verdict runs again in `spawn_host`.
+                            let reject_reason = if decision == SessionDecision::Reject {
                                 let _ = self.events.send(AgentEvent::Notice(format!(
                                     "session from {} denied by policy",
                                     incoming.display_name
                                 )));
-                            }
-                            let payload = match decision {
-                                SessionDecision::Reject => PeerPayload::Reject {
-                                    reason: "declined by the host".into(),
-                                },
-                                _ => PeerPayload::Accept,
+                                Some("declined by the host".to_string())
+                            } else {
+                                let policy = ViewerPolicy::parse(&self.cfg.viewers);
+                                match self
+                                    .census
+                                    .classify(policy, decision == SessionDecision::Full)
+                                {
+                                    Admission::Busy(reason) => {
+                                        let _ = self.events.send(AgentEvent::Notice(format!(
+                                            "session from {} refused: {reason}",
+                                            incoming.display_name
+                                        )));
+                                        Some(reason)
+                                    }
+                                    Admission::ForceViewOnly => {
+                                        let _ = self.events.send(AgentEvent::Notice(format!(
+                                            "viewers policy: {} admitted as a view-only observer",
+                                            incoming.display_name
+                                        )));
+                                        decision = SessionDecision::ViewOnly;
+                                        None
+                                    }
+                                    Admission::Admit => None,
+                                }
                             };
-                            if decision != SessionDecision::Reject {
+                            let payload = match &reject_reason {
+                                Some(reason) => PeerPayload::Reject { reason: reason.clone() },
+                                None => PeerPayload::Accept,
+                            };
+                            if reject_reason.is_none() {
                                 decisions.insert(incoming.from, (decision, std::time::Instant::now()));
                             }
                             sig.send(&SignalMessage::PeerSend(PeerSend { to: incoming.from, payload }))
@@ -859,6 +1028,41 @@ impl AgentService {
         view_only: bool,
         gate: &Arc<AuthGate>,
     ) {
+        // Viewer-count policy (`viewers`): the AUTHORITATIVE verdict —
+        // the census slot is taken atomically here, covering every
+        // accept path (signaling WebRTC/relay, LAN, meeting codes) and
+        // closing the races the early SessionIncoming check cannot (the
+        // census may move between the two passes). A refused viewer is
+        // still authenticated first — only a proven viewer learns the
+        // host is busy, and wrong passwords keep feeding the lockout
+        // gate — then told the reason via SessionReject.
+        let policy = ViewerPolicy::parse(&self.cfg.viewers);
+        let wants_control = !view_only;
+        let mut view_only = view_only;
+        let slot = match self.census.try_admit(policy, wants_control) {
+            Admission::Admit => Some(CensusSlot {
+                census: self.census.clone(),
+                was_control: wants_control,
+            }),
+            Admission::ForceViewOnly => {
+                let _ = self.events.send(AgentEvent::Notice(format!(
+                    "viewers policy: viewer {peer} admitted as a view-only observer"
+                )));
+                view_only = true;
+                Some(CensusSlot {
+                    census: self.census.clone(),
+                    was_control: false,
+                })
+            }
+            Admission::Busy(reason) => {
+                let _ = self.events.send(AgentEvent::Notice(format!(
+                    "session from {peer} refused: {reason}"
+                )));
+                self.reject_after_handshake(session, reason, gate);
+                return;
+            }
+        };
+
         // Event pump: HostEvent → AgentEvent for the UI.
         let (tx, rx) = mpsc::unbounded_channel();
         let events = self.events.clone();
@@ -938,6 +1142,10 @@ impl AgentService {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = &self.cfg.privacy_display;
         tokio::spawn(async move {
+            // The census slot lives exactly as long as this task — the
+            // guard releases it on EVERY exit path below (capture
+            // failure returns early, the rest end after host.run).
+            let _slot = slot;
             // Privacy mode v2 (Linux/X11): prefer a dedicated Xvfb virtual
             // display — the viewer sees and controls a SEPARATE desktop
             // while the physical screens keep showing the user's own.
@@ -1136,6 +1344,51 @@ impl AgentService {
         });
     }
 
+    /// Busy verdict: authenticate the refused viewer exactly like a
+    /// real session (the lockout gate still counts wrong proofs; a
+    /// proven viewer is the only one who learns the host is busy), then
+    /// send `SessionReject` with the policy reason and close — the same
+    /// wire shape the device-identity ACL deny path produces. Bounded:
+    /// a viewer that never finishes the handshake is dropped by the
+    /// timeout (the inner handshake carries its own 30 s limit).
+    fn reject_after_handshake(
+        &self,
+        mut session: SecureSession,
+        reason: String,
+        gate: &Arc<AuthGate>,
+    ) {
+        let password = self.cfg.effective_password();
+        let totp = self.cfg.totp_secret.clone();
+        let name = self.cfg.name.clone();
+        let host_id = {
+            let id = self.my_id.load(Ordering::Relaxed);
+            (id != 0).then_some(id)
+        };
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(45), async {
+                let ok = host_handshake(
+                    &mut session,
+                    password.as_deref(),
+                    totp.as_deref(),
+                    &name,
+                    host_id,
+                    Some(&gate),
+                )
+                .await
+                .is_ok();
+                if ok {
+                    let _ = session
+                        .send_msg(&Message::SessionReject(message::SessionReject { reason }))
+                        .await;
+                }
+                let _ = session.send_msg(&Message::Bye(ByeReason::Normal)).await;
+                session.close().await;
+            })
+            .await;
+        });
+    }
+
     /// Direct LAN listener: no signaling, password still required.
     pub async fn serve_lan(
         &self,
@@ -1205,6 +1458,10 @@ pub async fn run_meeting(
         unattended: true,
         my_id: Arc::new(AtomicU64::new(0)),
         mdns: None,
+        // The meeting host is one viewer by construction (the codes ARE
+        // the signaling, peer id 0) — a fresh census is enough; the
+        // `viewers` policy still applies to that one session.
+        census: Arc::default(),
     };
     let gate = svc.auth_gate();
 
@@ -1437,5 +1694,102 @@ mod proxy_tests {
         for url in ["ws://sig.example:80/signal", "ws://10.0.0.5:8080/signal"] {
             assert!(!is_loopback_endpoint(url), "{url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::{Admission, SessionCensus};
+    use crate::config::ViewerPolicy;
+
+    #[test]
+    fn single_admits_one_then_busy() {
+        let c = SessionCensus::default();
+        let p = ViewerPolicy::Single;
+        assert_eq!(c.try_admit(p, true), Admission::Admit);
+        assert_eq!(c.snapshot(), (1, 1));
+        // The second viewer is refused, with or without control intent.
+        assert_eq!(
+            c.classify(p, true),
+            Admission::Busy("host is busy — one viewer at a time".into())
+        );
+        assert_eq!(
+            c.try_admit(p, false),
+            Admission::Busy("host is busy — one viewer at a time".into())
+        );
+        assert_eq!(c.snapshot(), (1, 1), "busy verdicts take no slot");
+        // Release → the host is available again.
+        c.release(true);
+        assert_eq!(c.snapshot(), (0, 0));
+        assert_eq!(c.try_admit(p, false), Admission::Admit);
+        assert_eq!(c.snapshot(), (1, 0), "a view-only slot is not a controller");
+    }
+
+    #[test]
+    fn observe_forces_extra_controllers_view_only() {
+        let c = SessionCensus::default();
+        let p = ViewerPolicy::Observe(None);
+        assert_eq!(c.try_admit(p, true), Admission::Admit);
+        // Extra viewers wanting control are narrowed, view-only ones are
+        // admitted as-is — both count toward the total, none toward the
+        // controller cap.
+        assert_eq!(c.try_admit(p, true), Admission::ForceViewOnly);
+        assert_eq!(c.try_admit(p, false), Admission::Admit);
+        assert_eq!(c.snapshot(), (3, 1));
+        // The controller leaves: the next control-hungry viewer wins the
+        // controller slot.
+        c.release(true);
+        assert_eq!(c.try_admit(p, true), Admission::Admit);
+        assert_eq!(c.snapshot(), (3, 1));
+    }
+
+    #[test]
+    fn observe_cap_refuses_when_total_is_full() {
+        let c = SessionCensus::default();
+        let p = ViewerPolicy::Observe(Some(2));
+        assert_eq!(c.try_admit(p, true), Admission::Admit);
+        assert_eq!(c.try_admit(p, false), Admission::Admit);
+        // Cap takes priority over narrowing: a full house refuses
+        // everyone, controller or not.
+        assert_eq!(
+            c.try_admit(p, true),
+            Admission::Busy("viewer limit reached (2)".into())
+        );
+        assert_eq!(
+            c.try_admit(p, false),
+            Admission::Busy("viewer limit reached (2)".into())
+        );
+        c.release(false);
+        assert_eq!(c.try_admit(p, true), Admission::ForceViewOnly);
+        assert_eq!(c.snapshot(), (2, 1));
+    }
+
+    #[test]
+    fn multi_counts_sessions_of_any_kind() {
+        let c = SessionCensus::default();
+        let p = ViewerPolicy::Multi(2);
+        assert_eq!(c.try_admit(p, true), Admission::Admit);
+        assert_eq!(c.try_admit(p, false), Admission::Admit);
+        assert_eq!(
+            c.try_admit(p, true),
+            Admission::Busy("viewer limit reached (2)".into())
+        );
+        assert_eq!(c.snapshot(), (2, 1));
+        c.release(true);
+        c.release(false);
+        assert_eq!(c.snapshot(), (0, 0));
+        assert_eq!(c.try_admit(p, true), Admission::Admit);
+    }
+
+    #[test]
+    fn release_is_saturating() {
+        let c = SessionCensus::default();
+        c.release(true);
+        c.release(false);
+        assert_eq!(
+            c.snapshot(),
+            (0, 0),
+            "a double release must not panic or wrap"
+        );
     }
 }

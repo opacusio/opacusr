@@ -99,6 +99,89 @@ impl Permission {
     }
 }
 
+/// How many viewers may share one host simultaneously, and what the
+/// extras are allowed to do (the `viewers` config key). The counter is
+/// enforced on every accept path (signaling, LAN, meeting codes) and
+/// checked atomically, so two racing requests cannot both slip through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerPolicy {
+    /// One viewer at a time (the default): a second viewer's session is
+    /// refused with an explicit «host is busy» reason — the
+    /// TeamViewer-style posture. Today's default since v0.19.0: before
+    /// the policy existed any number of viewers could connect freely.
+    Single,
+    /// Observation mode: the FIRST viewer keeps the negotiated
+    /// permission; while a controller is active every additional viewer
+    /// is FORCED view-only (they watch the same host instead of
+    /// fighting over the input). The optional number bounds the TOTAL
+    /// concurrent sessions (`observe=5`); plain `observe` is unbounded.
+    Observe(Option<usize>),
+    /// Up to N simultaneous viewers, each keeping its negotiated
+    /// permission (multiple controllers — for trusted setups like pair
+    /// programming; every session still injects input, so expect
+    /// fighting cursors).
+    Multi(usize),
+}
+
+/// Valid range for the numeric limits (`observe=N`, `multi=N`): each
+/// viewer opens its own capture + encoder, so the policy caps the
+/// fleet size at something a host can survive.
+const VIEWERS_LIMIT_MAX: usize = 16;
+
+impl ViewerPolicy {
+    /// Parse the config string. Fail-closed: unknown values and limits
+    /// outside `1..=16` resolve to [`ViewerPolicy::Single`] (the safe
+    /// default — an unparseable policy must never WIDEN what viewers
+    /// may do).
+    pub fn parse(s: &str) -> Self {
+        let s = s.trim().to_ascii_lowercase();
+        if s.is_empty() || s == "single" || s == "one" {
+            return Self::Single;
+        }
+        // A bare number reads as `multi=N` (`viewers = 3`).
+        if let Ok(n) = s.parse::<usize>() {
+            return Self::limit_multi(n);
+        }
+        let (kind, num) = match s.split_once(['=', ':']) {
+            Some((k, n)) => (k.trim(), Some(n.trim().parse::<usize>())),
+            None => (s.as_str(), None),
+        };
+        match kind {
+            "observe" | "observer" => match num {
+                None => Self::Observe(None),
+                Some(Ok(n)) if (1..=VIEWERS_LIMIT_MAX).contains(&n) => Self::Observe(Some(n)),
+                _ => Self::Single,
+            },
+            "multi" => match num {
+                None => Self::limit_multi(2),
+                Some(Ok(n)) => Self::limit_multi(n),
+                Some(Err(_)) => Self::Single,
+            },
+            _ => Self::Single,
+        }
+    }
+
+    /// `multi=N` with the range check; out-of-range N falls back to
+    /// Single (fail-closed).
+    fn limit_multi(n: usize) -> Self {
+        if (1..=VIEWERS_LIMIT_MAX).contains(&n) {
+            Self::Multi(n)
+        } else {
+            Self::Single
+        }
+    }
+
+    /// The canonical config string (round-trips through [`parse`]).
+    pub fn as_str(self) -> String {
+        match self {
+            Self::Single => "single".into(),
+            Self::Observe(None) => "observe".into(),
+            Self::Observe(Some(n)) => format!("observe={n}"),
+            Self::Multi(n) => format!("multi={n}"),
+        }
+    }
+}
+
 /// One ACL entry. Two matching modes:
 /// * `peer_fingerprint` non-empty — the rule matches a VERIFIED viewer
 ///   device identity (lowercase hex SHA-256 of the Ed25519 public key,
@@ -300,6 +383,15 @@ pub struct AgentConfig {
     /// interface — safe default) | `any` (arbitrary targets). View-only
     /// sessions never get tunnels regardless of this setting.
     pub tunnel: String,
+    /// Viewer-count policy for concurrent sessions on one host
+    /// (`viewers`, see [`ViewerPolicy`]): `single` (the default — one
+    /// viewer at a time, extra viewers are refused with an explicit
+    /// «host is busy» after their password proof), `observe` (one
+    /// controller, every extra viewer runs view-only; optional total
+    /// cap `observe=5`), `multi=N` (up to N simultaneous viewers, each
+    /// keeping its negotiated permission). Unknown values fall back to
+    /// `single`.
+    pub viewers: String,
     /// Last ID the signaling server assigned to this machine. Persisted
     /// so the GUI can display it (dimmed) while the agent is offline —
     /// the ID itself is minted server-side at registration.
@@ -425,6 +517,7 @@ impl Default for AgentConfig {
             print_redirect: true,
             print_spool_dir: crate::config::data_root().join("OpacusR-Print"),
             tunnel: "loopback".into(),
+            viewers: "single".into(),
             last_peer_id: None,
             machine_key: None,
             start_agent_automatically: true,
@@ -1120,5 +1213,47 @@ mod tests {
         std::env::remove_var("OPACUSR_CONFIG_DIR");
         assert_ne!(config_root(), dir);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn viewer_policy_parse() {
+        use ViewerPolicy::{Multi, Observe, Single};
+        // The default and its aliases.
+        assert_eq!(ViewerPolicy::parse(""), Single);
+        assert_eq!(ViewerPolicy::parse(" single "), Single);
+        assert_eq!(ViewerPolicy::parse("ONE"), Single);
+        assert_eq!(
+            ViewerPolicy::parse(AgentConfig::default().viewers.as_str()),
+            Single
+        );
+        // Observation: unbounded and capped; separators both ways.
+        assert_eq!(ViewerPolicy::parse("observe"), Observe(None));
+        assert_eq!(ViewerPolicy::parse(" Observer "), Observe(None));
+        assert_eq!(ViewerPolicy::parse("observe=5"), Observe(Some(5)));
+        assert_eq!(ViewerPolicy::parse("observe:2"), Observe(Some(2)));
+        assert_eq!(ViewerPolicy::parse("observe=1"), Observe(Some(1)));
+        // Multi: explicit, separator-free shorthand for `multi`, bare
+        // numbers read as `multi=N`.
+        assert_eq!(ViewerPolicy::parse("multi"), Multi(2));
+        assert_eq!(ViewerPolicy::parse("multi=3"), Multi(3));
+        assert_eq!(ViewerPolicy::parse("multi:4"), Multi(4));
+        assert_eq!(ViewerPolicy::parse("3"), Multi(3));
+        assert_eq!(ViewerPolicy::parse("16"), Multi(16));
+        // Fail-closed: garbage and out-of-range limits must never WIDEN
+        // what viewers may do — everything lands on Single.
+        assert_eq!(ViewerPolicy::parse("nonsense"), Single);
+        assert_eq!(ViewerPolicy::parse("observe=0"), Single);
+        assert_eq!(ViewerPolicy::parse("observe=17"), Single);
+        assert_eq!(ViewerPolicy::parse("observe=x"), Single);
+        assert_eq!(ViewerPolicy::parse("multi=0"), Single);
+        assert_eq!(ViewerPolicy::parse("multi=99"), Single);
+        assert_eq!(ViewerPolicy::parse("17"), Single);
+        assert_eq!(ViewerPolicy::parse("multi=x"), Single);
+        assert_eq!(ViewerPolicy::parse("single=y"), Single);
+        // Round-trip: the canonical string parses back to the same
+        // policy (the GUI writes as_str() into the config).
+        for p in [Single, Observe(None), Observe(Some(5)), Multi(3)] {
+            assert_eq!(ViewerPolicy::parse(&p.as_str()), p);
+        }
     }
 }

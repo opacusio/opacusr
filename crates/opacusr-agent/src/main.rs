@@ -365,6 +365,27 @@ async fn run(
             cfg.lan_port
         );
     }
+    let policy = opacusr_agent::config::ViewerPolicy::parse(&cfg.viewers);
+    if policy != opacusr_agent::config::ViewerPolicy::Single {
+        let policy_text = match policy {
+            opacusr_agent::config::ViewerPolicy::Single => unreachable!("guarded above"),
+            opacusr_agent::config::ViewerPolicy::Observe(None) => {
+                "one viewer controls, extra viewers watch (view-only)".to_string()
+            }
+            opacusr_agent::config::ViewerPolicy::Observe(Some(n)) => {
+                format!("one viewer controls, extra viewers watch, at most {n} sessions")
+            }
+            opacusr_agent::config::ViewerPolicy::Multi(n) => {
+                format!("up to {n} simultaneous viewers (each keeps its ACL permission)")
+            }
+        };
+        eprintln!("Viewer policy ({}): {policy_text}.", cfg.viewers.trim());
+    }
+
+    // One census for BOTH services below: the signaling path and the LAN
+    // listener serve the same host, so the viewer-count policy must count
+    // their sessions together.
+    let census = std::sync::Arc::new(opacusr_agent::service::SessionCensus::default());
 
     let service = AgentService {
         cfg: cfg.clone(),
@@ -373,6 +394,7 @@ async fn run(
         unattended,
         my_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         mdns: None,
+        census: census.clone(),
     };
 
     // Console UI: event log.
@@ -448,6 +470,7 @@ async fn run(
                 unattended: true, // LAN still requires the password
                 my_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 mdns: None,
+                census: census.clone(),
             };
             lan_service
                 .serve_lan(cfg.lan_port, shutdown_rx.clone())

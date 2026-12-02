@@ -5,7 +5,7 @@
 
 use egui::{Context, Ui};
 
-use opacusr_agent::config::Permission;
+use opacusr_agent::config::{Permission, ViewerPolicy};
 
 use crate::app::App;
 use crate::theme;
@@ -399,6 +399,69 @@ fn security_tab(ui: &mut Ui, app: &mut App) {
                     let _ = app.config.save();
                 }
                 crate::hint(ui, "для подключений без присмотра, не попавших в ACL");
+            });
+            ui.end_row();
+
+            ui.label("Зрители");
+            ui.vertical(|ui| {
+                // The viewer-count policy (`viewers`): parsed once, edited
+                // through a small preset list — custom caps stay
+                // config-file-only (`viewers = "observe=5"` / `"multi=3"`).
+                let policy = ViewerPolicy::parse(&app.config.viewers);
+                let mut chosen = policy;
+                let selected = match policy {
+                    ViewerPolicy::Single => "один зритель за раз".to_string(),
+                    ViewerPolicy::Observe(None) => "наблюдение: управляет один".to_string(),
+                    ViewerPolicy::Observe(Some(n)) => format!("наблюдение (до {n} всего)"),
+                    ViewerPolicy::Multi(n) => format!("до {n} одновременно"),
+                };
+                egui::ComboBox::from_id_salt("viewers_policy")
+                    .selected_text(selected)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut chosen,
+                            ViewerPolicy::Single,
+                            "один зритель за раз",
+                        );
+                        ui.selectable_value(
+                            &mut chosen,
+                            ViewerPolicy::Observe(None),
+                            "наблюдение: управляет один, остальные смотрят",
+                        );
+                        ui.selectable_value(
+                            &mut chosen,
+                            ViewerPolicy::Multi(2),
+                            "до 2 одновременно (права по ACL)",
+                        );
+                    });
+                if chosen != policy {
+                    app.config.viewers = chosen.as_str();
+                    match app.config.save() {
+                        Ok(_) => {
+                            app.status_message = match chosen {
+                                ViewerPolicy::Single => {
+                                    "Один зритель за раз: вторая сессия получит «занято».".into()
+                                }
+                                ViewerPolicy::Observe(_) => {
+                                    "Наблюдение: управляет один зритель, остальные только смотрят.".into()
+                                }
+                                ViewerPolicy::Multi(n) => {
+                                    format!("До {n} одновременных зрителей (каждый — по правилам ACL).")
+                                }
+                            };
+                        }
+                        Err(e) => {
+                            app.config.viewers = policy.as_str();
+                            app.status_message = format!("Не сохранить: {e}");
+                        }
+                    }
+                }
+                crate::hint(
+                    ui,
+                    "точно настроить лимиты: viewers = \"observe=5\" (до 5 всего) или \
+                     \"multi=3\" в agent.toml",
+                );
             });
             ui.end_row();
 
