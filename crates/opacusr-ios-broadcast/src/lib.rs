@@ -28,13 +28,15 @@
 //! cannot inject remote input; the roadmap keeps «input bridging where
 //! iOS allows» open) — the password gate still applies on the wire.
 //!
-//! Everything below is `cfg(target_os = "ios")`: on every other platform
-//! this crate is an empty staticlib whose `config` module (the JSON
-//! contract) still compiles and unit-tests on the desktop.
+//! The FFI entry module compiles on EVERY platform (same discipline as
+//! `opacusr-capture::replaykit` and `android_projection.rs`): desktop
+//! `cargo clippy/test` type-checks the iOS wiring permanently, so an
+//! iOS-only type error can never surface for the first time in the CI
+//! mobile job. On non-iOS targets the exported C symbols just sit in
+//! the local staticlib, unused.
 
 pub mod config;
 
-#[cfg(target_os = "ios")]
 mod entry {
     use crate::config::BroadcastSpec;
     use opacusr_agent::service::{AgentEvent, AgentService, SessionDecision};
@@ -88,6 +90,7 @@ mod entry {
     /// SAFETY: `config_json` must be a valid NUL-terminated UTF-8 C
     /// string (Swift passes the UserDefaults string it read).
     #[no_mangle]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)] // exported C symbol: the ABI mandates raw-pointer params (null-checked below)
     pub extern "C" fn opacusr_broadcast_start(config_json: *const c_char) -> c_int {
         if HANDLE.lock().map(|g| g.is_some()).unwrap_or(true) {
             tracing::warn!(target: "opacusr", "broadcast: start refused — already running");
@@ -199,6 +202,7 @@ mod entry {
     /// SAFETY: `data` must point at `len` readable bytes (the locked
     /// CVPixelBuffer plane).
     #[no_mangle]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)] // exported C symbol: the ABI mandates raw-pointer params (null-checked below)
     pub extern "C" fn opacusr_broadcast_push_video(
         data: *const u8,
         len: usize,
@@ -253,13 +257,13 @@ mod entry {
     pub extern "C" fn opacusr_broadcast_status_json() -> *const c_char {
         // One leaked byte per process lifetime is cheaper than racing
         // readers against a mutex-backed buffer they must copy anyway.
-        let leaked: &'static CString =
-            Box::leak(CString::new(status_doc()).unwrap_or_else(|_| CString::default()));
+        let leaked: &'static CString = Box::leak(Box::new(
+            CString::new(status_doc()).unwrap_or_else(|_| CString::default()),
+        ));
         leaked.as_ptr()
     }
 }
 
-#[cfg(target_os = "ios")]
 pub use entry::{
     opacusr_broadcast_push_video, opacusr_broadcast_start, opacusr_broadcast_status_json,
     opacusr_broadcast_stop,
