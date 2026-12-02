@@ -68,12 +68,9 @@ targets:
     sources:
       - path: Broadcast
     dependencies:
-      # The broadcast sample handler lives here (RCBroadcastSampleHandler):
-      # a proper sdk dependency keeps the framework in the link phase AND
-      # in the Swift explicit-modules map — importing it merely through a
-      # linker flag left the extension's Swift frontend with an empty
-      # module (the superclass resolved to "not NSObject" and every
-      # override failed).
+      # The broadcast sample handler (RPBroadcastSampleHandler) lives in
+      # ReplayKit — link the framework through the build system, not
+      # through a hand-rolled linker flag.
       - sdk: ReplayKit.framework
     settings:
       base:
@@ -82,13 +79,6 @@ targets:
         INFOPLIST_FILE: gen/Broadcast-Info.plist
         SWIFT_OBJC_BRIDGING_HEADER: Broadcast/broadcast.h
         CODE_SIGN_ENTITLEMENTS: entitlements/broadcast.entitlements
-        # Xcode 26 defaults to Swift explicit modules; in that mode the
-        # extension's frontend resolved ReplayKit to an EMPTY module (the
-        # PCM was built, RCBroadcastSampleHandler still "not in scope").
-        # The classic implicit-module import path — exactly what the
-        # app target's UIKit wiring effectively validated — resolves the
-        # framework fine, so keep it here.
-        SWIFT_ENABLE_EXPLICIT_MODULES: "NO"
     configFiles:
       Debug: gen/native-broadcast.xcconfig
       Release: gen/native-broadcast.xcconfig

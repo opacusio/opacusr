@@ -20,7 +20,7 @@ import ReplayKit
 /// Audio samples are ignored: the agent is built without the audio
 /// feature on iOS (the vendored Opus is not wired for that target).
 @objc(SampleHandler)
-class SampleHandler: RCBroadcastSampleHandler {
+class SampleHandler: RPBroadcastSampleHandler {
 
     private static let appGroupSuite = "group.io.opacusr.app"
     private static let configKey = "opacusr.broadcast.config"
