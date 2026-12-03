@@ -1302,7 +1302,7 @@ impl App {
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         crate::android_sysui::set_landscape(false);
-        crate::android_sysui::set_keyboard(false);
+        crate::soft_keyboard::set_soft_keyboard(&self.ctx, false);
         crate::android_sysui::set_immersive(false);
         if let Some(s) = &mut self.session {
             s.soft_keyboard_on = false;

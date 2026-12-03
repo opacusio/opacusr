@@ -27,6 +27,10 @@ pub mod service_ctl;
 pub mod settings;
 #[cfg(windows)]
 pub mod single_instance;
+/// The platform-neutral soft-keyboard switch for touch platforms
+/// (Android JNI hook / iOS ViewportCommand::IMEAllowed; see the module
+/// docs). Compiled on ALL targets so desktop builds type-check it.
+pub mod soft_keyboard;
 pub mod theme;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod tray;

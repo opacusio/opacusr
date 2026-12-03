@@ -216,7 +216,7 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
             .clicked()
         {
             s.soft_keyboard_on = !s.soft_keyboard_on;
-            crate::android_sysui::set_keyboard(s.soft_keyboard_on);
+            crate::soft_keyboard::set_soft_keyboard(ui.ctx(), s.soft_keyboard_on);
         }
         if ui.button("⛶").on_hover_text("Во весь экран").clicked() {
             set_chromeless(ui.ctx(), s, true);
@@ -377,6 +377,27 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
         }
         if s.audio_on && ui.toggle_value(&mut s.audio_muted, "🔇").changed() {
             let _ = s.commands.send(Command::AudioMute(s.audio_muted));
+        }
+        // Touch targets need the on-screen typing controls: the ⌨ toggle
+        // summons the soft keyboard for REMOTE typing (the keystrokes
+        // belong to the remote desktop, not to a UI field), and the
+        // ⌶ strip carries the control keys no soft keyboard can
+        // produce (Ctrl/Alt/F1–F12/arrows). Android gets both from its
+        // call menu; iOS has no call menu — the desktop toolbar serves
+        // it, so the buttons ride here.
+        #[cfg(target_os = "ios")]
+        {
+            ui.toggle_value(&mut s.panel_keys, "⌶")
+                .on_hover_text("Клавиши (Ctrl/F1/стрелки)");
+            if ui
+                .button(if s.soft_keyboard_on { "⌨ ✓" } else { "⌨" })
+                .on_hover_text("Экранная клавиатура")
+                .clicked()
+            {
+                s.soft_keyboard_on = !s.soft_keyboard_on;
+                crate::soft_keyboard::set_soft_keyboard(ui.ctx(), s.soft_keyboard_on);
+            }
+            ui.separator();
         }
         ui.separator();
         // Quality: named presets first (the common case), the raw
@@ -590,16 +611,17 @@ fn fullscreen_overlays(
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.style_mut().spacing.button_padding = egui::vec2(8.0, 4.0);
-                    // Soft keyboard (Android only — the hook is a no-op
-                    // elsewhere; desktop has a physical keyboard).
-                    #[cfg(target_os = "android")]
+                    // Soft keyboard (touch platforms: Android rides the
+                    // JNI hook, iOS rides ViewportCommand::IMEAllowed;
+                    // desktop has a physical keyboard).
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
                     if ui
                         .button(if s.soft_keyboard_on { "⌨ ✓" } else { "⌨" })
                         .on_hover_text("Экранная клавиатура")
                         .clicked()
                     {
                         s.soft_keyboard_on = !s.soft_keyboard_on;
-                        crate::android_sysui::set_keyboard(s.soft_keyboard_on);
+                        crate::soft_keyboard::set_soft_keyboard(ui.ctx(), s.soft_keyboard_on);
                     }
                     sticky_mod_button(ui, s, "Ctrl", mods::CTRL);
                     sticky_mod_button(ui, s, "Alt", mods::ALT);
@@ -659,7 +681,7 @@ pub(crate) fn set_chromeless(ctx: &Context, s: &mut SessionHandle, on: bool) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     if !on && s.soft_keyboard_on {
         s.soft_keyboard_on = false;
-        crate::android_sysui::set_keyboard(false);
+        crate::soft_keyboard::set_soft_keyboard(ctx, false);
     }
     crate::android_sysui::set_immersive(on);
 }
@@ -1184,14 +1206,14 @@ fn capture_input(
         }
     }
 
-    // Keyboard: desktop forwards while the view has focus; on Android
-    // the soft keyboard is summoned via the ⌨ button and may hold the
-    // focus itself — forward while it is open even if egui's focus
+    // Keyboard: desktop forwards while the view has focus; on touch
+    // platforms (Android/iOS) the soft keyboard is summoned via the ⌨
+    // button and may hold the focus itself — forward while it is open even if egui's focus
     // landed elsewhere, otherwise typed text is silently dropped. While
     // a popup menu is open the keys belong to the menu, not the host.
     #[allow(unused_mut)]
     let mut keyboard_live = response.has_focus() && !popup_open;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     if s.soft_keyboard_on && !popup_open {
         keyboard_live = true;
     }
