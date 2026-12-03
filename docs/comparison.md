@@ -6,6 +6,9 @@ worth copying. Written 2026-10 against OpacusR v0.4.0 + current main
 documented ones (TeamViewer Remote / AnyDesk Free–Professional); quotas
 and prices change, the structural gaps do not.
 
+Matrix rows refreshed 2026-12 against v0.19.0 WIP: every ❌ that closed
+since carries its shipping version; what stayed open stays honest.
+
 The short version: OpacusR already covers the *core* remote-control loop
 (streaming, input, files, chat, terminal, unattended access, audio,
 clipboard, multi-monitor, adaptive quality) and is **ahead** in openness
@@ -18,33 +21,33 @@ in polish, host-side ergonomics and enterprise niceties.
 
 | Feature | TeamViewer | AnyDesk | OpacusR | Where / plan |
 | --- | --- | --- | --- | --- |
-| Screen streaming + remote input | ✅ | ✅ | ✅ | core (JPEG/H.264, adaptive quality) |
+| Screen streaming + remote input | ✅ | ✅ | ✅ | core (JPEG/H.264/AV1, adaptive quality) |
 | Multi-monitor select | ✅ | ✅ | ✅ | shipped (v0.3.0) |
-| File transfer | ✅ | ✅ | ✅ | shipped; drag-and-drop into the window missing |
+| File transfer | ✅ | ✅ | ✅ | shipped; drag-and-drop into the window + file pickers, both directions (v0.6.0 WIP; folder drops still open) |
 | Chat during session | ✅ | ✅ | ✅ | shipped |
 | Remote terminal/PTY | ✅ (PowerShell) | ➖ (TCP tunnel only) | ✅ | shipped (PTY) |
 | Clipboard sync | ✅ | ✅ | ✅ | shipped (echo-suppressed) |
 | Audio streaming | ✅ | ✅ | ✅ | shipped (WASAPI loopback / cpal, Opus) |
 | Unattended access + password | ✅ | ✅ | ✅ | shipped (keychain-stored) |
 | **Lock host's physical input** | ✅ | ✅ | ✅ | **shipped (v0.5.0)** — Windows LL hooks swallow physical events (injected remote input passes), Linux evdev grabs; Ctrl+Alt+Del stays available; view-only never locks |
-| Session recording | ✅ | ✅ | ❌ | **gap — M1/M3 candidate** (host-side, opt-in) |
-| Two-factor auth (TOTP) for unattended | ✅ | ✅ | ❌ | **gap — M2 candidate** (next to the keychain password) |
-| TCP tunneling / port forwarding | ✅ (VPN) | ✅ | ❌ | **gap — M2/M3 candidate** (reuse SecureSession framing) |
-| Wake-on-LAN / reboot & auto-reconnect | ✅ | ✅ | ❌ | needs service mode (already M2) |
-| Privacy mode (blank host's physical screen) | ✅ | ✅ | ❌ | hard — needs dummy display driver; M3, research item |
-| Remote printing | ✅ | ✅ | ❌ | big per-OS spooler work; M3, likely "evaluate" |
-| Address book / saved connections | ✅ | ✅ | ❌ | easy UX win — M1 candidate |
-| Connection history / session log | ✅ | ✅ | ❌ | M1/M3 (agent already logs auth events) |
-| Session stats panel (quality tier, loss) | ✅ | ✅ | ❌ | already roadmap M1 |
-| Fullscreen/hotkeys, quality presets | ✅ | ✅ | partial | already roadmap M1 |
-| Remote process/task control | ✅ (sysinfo) | ➖ | ❌ | M2 candidate (small: list + kill over PTY-style messages) |
-| Auto-update (in-app install) | ✅ | ✅ | ❌ | check-only today; signed artifacts exist (M3) |
-| Mobile client (view/control from phone) | ✅ | ✅ | ❌ | roadmap M4 |
-| Multi-viewer observation | ✅ | paid tiers | ❌ (concurrent sessions already work) | roadmap M3 |
-| Whiteboard / annotation | ✅ | ➖ | ❌ | M3, low priority |
+| Session recording | ✅ | ✅ | ✅ | **shipped (v0.6.0 WIP)** — host-side opt-in MP4, viewer REC indicator |
+| Two-factor auth (TOTP) for unattended | ✅ | ✅ | ✅ | **shipped (v0.6.0 WIP)** — RFC 6238, lockout-integrated |
+| TCP tunneling / port forwarding | ✅ (VPN) | ✅ | ✅ | **shipped (v0.6.0 WIP)** — SSH-style local forwarding, loopback-safe policies |
+| Wake-on-LAN / reboot & auto-reconnect | ✅ | ✅ | ➖ | partial — **reboot & auto-reconnect shipped**: the Windows SCM service auto-starts at boot and supervises an agent child in the active console session (v0.10.0), macOS rides a LaunchAgent (RunAtLoad + KeepAlive); the agent re-registers, unattended access resumes. Honest bound: no pre-logon capture (no active console session — nothing to show). Wake-on-LAN never implemented |
+| Privacy mode (blank host's physical screen) | ✅ | ✅ | ✅ | **shipped (v0.19.0 WIP)** — Linux/X11 per-session Xvfb, the Windows opacusr IddCx virtual-display driver, macOS v1 blanking |
+| Remote printing | ✅ | ✅ | ✅ | **shipped (v0.19.0 WIP, both halves)** — proto v12 print channel + the Windows «Microsoft Print To PDF» Local-Port printer + the CUPS backend queue |
+| Address book / saved connections | ✅ | ✅ | ✅ | **shipped (v0.6.0 WIP)** |
+| Connection history / session log | ✅ | ✅ | ➖ | partial — recent connections ride the address book (v0.6.0 WIP); the agent logs auth events (security.md); no per-session audit log |
+| Session stats panel (quality tier, loss) | ✅ | ✅ | ✅ | **shipped (M1 Session UX)** — host-side encode/capture EWMAs, live target fps, lost-frame counter; the «Соединение» transport row (v0.19.0 WIP) |
+| Fullscreen/hotkeys, quality presets | ✅ | ✅ | ✅ | **shipped (M1 Session UX)** — F11 + ⛶ drive one fullscreen switch; named presets |
+| Remote process/task control | ✅ (sysinfo) | ➖ | ➖ | still open (low priority) — a dedicated list+kill channel; the PTY terminal covers it interactively today |
+| Auto-update (in-app install) | ✅ | ✅ | ✅ | **shipped** — check-on-start (v0.4.0) + the opt-in SHA-256-verified download-and-swap (viewer banner button, `opacusr-agent update`); Authenticode signing remains the last hardening step |
+| Mobile client (view/control from phone) | ✅ | ✅ | ✅ | **shipped (M4)** — Android viewer + phone-as-host (APKs on every tag); iOS viewer + ReplayKit host (unsigned IPA; TestFlight = paid account) |
+| Multi-viewer observation | ✅ | paid tiers | ✅ | **shipped (M3)** — the `viewers` policy: single / observe (extras forced view-only) / multi=N |
+| Whiteboard / annotation | ✅ | ➖ | ❌ | deliberately out of scope (What we will NOT copy below) |
 | Voice chat / meetings | ✅ | ➖ | ❌ | likely non-goal (see below) |
 | Custom branded clients | ✅ | ✅ | ❌ | likely non-goal (AGPL single binary) |
-| LAN auto-discovery (mDNS/Bonjour) | ✅ | ✅ | planned | serverless phase 3 |
+| LAN auto-discovery (mDNS/Bonjour) | ✅ | ✅ | ✅ | **shipped (serverless phase 3)** — `_opacusr._tcp.local.`, the connect tab lists discovered hosts |
 | **Self-hosted signaling + relay** | ➖ (on-prem = enterprise $$) | ✅ (on-prem paid) | ✅ free | shipped |
 | **Zero-infra mode (no server at all)** | ❌ | ❌ | ✅ | shipped (embedded signaling + tunnels, docs/serverless.md) |
 | **Open source, auditable** | ❌ | ❌ | ✅ AGPL | structural advantage |
@@ -64,28 +67,28 @@ in polish, host-side ergonomics and enterprise niceties.
 **P0 — small, high user-visible value**
 
 1. ~~Lock host input while a viewer is connected~~ — shipped in v0.5.0 (`--lock-input` / GUI checkbox, TeamViewer-style).
-2. Address book: saved hosts (name → endpoints + ID), recent connections.
-3. Session stats panel + fullscreen hotkeys (already M1; ship them).
-4. Drag-and-drop files onto the viewer window.
+2. ~~Address book: saved hosts (name → endpoints + ID), recent connections~~ — shipped in v0.6.0 WIP.
+3. ~~Session stats panel + fullscreen hotkeys~~ — shipped (M1 Session UX: one fullscreen switch, named presets, the stats panel with host-side EWMAs + live fps + the lost-frame counter).
+4. ~~Drag-and-drop files onto the viewer window~~ — shipped in v0.6.0 WIP (both directions + file pickers; folder drops still open).
 
 **P1 — differentiating security/ops**
 
-5. TOTP second factor for unattended access (server-side-free: the agent
-   verifies; pairs with the existing lockout).
-6. Session recording (host-side, opt-in, clearly announced in-session).
-7. TCP tunneling over the existing session channel (AnyDesk-style).
-8. Reboot-and-reconnect (graceful agent restart; needs Windows service /
-   launchd from M2).
-9. Signaling over corporate proxies (HTTP CONNECT/SOCKS5 in the WS client).
+5. ~~TOTP second factor for unattended access~~ — shipped in v0.6.0 WIP (RFC 6238, lockout-integrated).
+6. ~~Session recording (host-side, opt-in, clearly announced in-session)~~ — shipped in v0.6.0 WIP (host MP4, viewer REC indicator).
+7. ~~TCP tunneling over the existing session channel (AnyDesk-style)~~ — shipped in v0.6.0 WIP (SSH-style local forwarding).
+8. ~~Reboot-and-reconnect (graceful agent restart; needs Windows service / launchd from M2)~~ — shipped: the Windows SCM service auto-starts at boot and supervises the agent child (v0.10.0), macOS rides the LaunchAgent (RunAtLoad + KeepAlive); the agent re-registers and unattended access resumes. Honest bound: no pre-logon capture (no active console session — nothing to show).
+9. ~~Signaling over corporate proxies (HTTP CONNECT/SOCKS5 in the WS client)~~ — shipped in v0.10.0 (SOCKS5 + HTTP CONNECT carrying the signaling WebSocket and the TCP relay, agent `proxy` key + viewer connect form).
 
 **P2 — bigger bets, keep on the roadmap**
 
-10. Privacy mode (Windows dummy display driver; research first).
-11. Remote printing (evaluate effort per OS; possibly CUPS-only first).
-12. Mobile viewer (M4) — the biggest remaining platform gap.
-13. Auto-update channel with in-app install (artifacts are already signed
-    and checksummed by the release pipeline).
+10. ~~Privacy mode (Windows dummy display driver; research first)~~ — shipped in v0.19.0 WIP (Linux/X11 Xvfb per session, the Windows opacusr IddCx virtual-display driver, macOS v1 blanking).
+11. ~~Remote printing (evaluate effort per OS; possibly CUPS-only first)~~ — shipped in v0.19.0 WIP (proto v12 print channel + Windows PDF Local-Port printer + CUPS backend — no platform left out).
+12. ~~Mobile viewer (M4) — the biggest remaining platform gap~~ — shipped (Android viewer + phone-as-host on every release tag; iOS viewer + ReplayKit host as an unsigned IPA; TestFlight waits for the paid Apple Developer account).
+13. ~~Auto-update channel with in-app install~~ — shipped (check-on-start since v0.4.0; the opt-in SHA-256-verified download-and-swap completed the channel; Authenticode signing is the last hardening step).
 
-Everything else from the matrix maps onto the existing milestones
-(M1 media/UX, M2 trust, M3 scale/ops, M4 mobile) or the zero-infra
-networking phases (mDNS, manual codes) in [roadmap.md](roadmap.md).
+As of the 2026-12 refresh every P0/P1/P2 item above has shipped. What
+remains from the matrix: Wake-on-LAN, the dedicated process/task-control
+channel (list + kill), DnD folder drops, and the signing hardening
+(Authenticode for the update artifacts, TestFlight/App Store for iOS —
+both need paid signing infrastructure). Whiteboards and voice meetings
+stay deliberate non-goals.
