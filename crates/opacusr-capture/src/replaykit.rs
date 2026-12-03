@@ -243,7 +243,13 @@ mod tests {
     use super::*;
 
     /// The module-level statics (SLOT/STARTED/SEQ) are shared process
-    /// state — the tests that flip them must not run concurrently.
+    /// state — EVERY test here takes this lock, not only the ones that
+    /// flip STARTED: the harness runs test threads concurrently, and a
+    /// plain push/read pair (no lock) once interleaved with
+    /// `capture_serves_the_latest_frame_while_active`'s 2×2 push so the
+    /// slot handed back the WRONG frame (`latest_frame()` returned
+    /// (2, 2) for a 3×2 push — CI run 47021821008). The window is only
+    /// the microseconds between our push and our read, but it is real.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// BGRA helper: build one padded row set. Pixel (x, y) = (r, g, b, a)
@@ -264,6 +270,7 @@ mod tests {
 
     #[test]
     fn push_swizzles_and_honors_stride() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (w, h) = (3u32, 2u32);
         let bpr = 20usize; // padded beyond w*4 = 12
         let buf = bgra_frame(w, h, bpr);
@@ -282,6 +289,7 @@ mod tests {
 
     #[test]
     fn push_rejects_bad_geometry() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let buf = bgra_frame(4, 4, 16);
         assert!(push_bgra(&buf, 8, 4, 4).is_err(), "stride < w*4");
         assert!(push_bgra(&buf[..30], 16, 4, 4).is_err(), "truncated buffer");
