@@ -90,19 +90,45 @@ mod tests {
 
     #[test]
     fn list_includes_the_running_process_sorted_by_cpu() {
+        // Burn one core for the whole enumeration window (~1.3 s): the
+        // CPU-delta field then puts our process at the TOP of the
+        // snapshot. Without this the row is a legitimate truncation
+        // victim on a >400-process runner (macOS CI carries that many)
+        // whenever the test binary idles at ~0% during the window —
+        // CI run 47264489435 attempt 1 died exactly there.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spin = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut acc = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    acc = acc.wrapping_add(std::hint::black_box(7)).wrapping_mul(3);
+                }
+                std::hint::black_box(acc);
+            })
+        };
         let entries = list_processes().expect("enumeration works on a CI runner");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        spin.join().expect("the spinner joins");
+
         assert!(
             entries.len() > 1,
             "a CI runner carries more than one process, got {}",
             entries.len()
         );
-        // Our own process is alive, so it must be in the snapshot.
+        assert!(
+            entries.len() <= PROC_LIST_CAP,
+            "the snapshot must not exceed the cap, got {}",
+            entries.len()
+        );
+        // Our process burned a full core during the CPU window, so it
+        // sorts into the top rows — the snapshot must contain it.
         let me = std::process::id();
         assert!(
             entries.iter().any(|e| e.pid == me),
             "the running test process (pid {me}) is missing from the snapshot"
         );
-        // CPU-descending (name-ascending tie-break) and the cap.
+        // CPU-descending (name-ascending tie-break).
         for w in entries.windows(2) {
             let a = &w[0];
             let b = &w[1];
