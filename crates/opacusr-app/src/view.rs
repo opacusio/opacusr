@@ -1630,13 +1630,21 @@ fn files_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
         );
         return;
     }
-    crate::hint(ui, "Перетащите файлы в окно, чтобы отправить их на хост.");
+    crate::hint(
+        ui,
+        "Перетащите файлы или папки в окно, чтобы отправить их на хост.",
+    );
     ui.horizontal(|ui| {
         if ui.button("⬆ Отправить файлы…").clicked() {
             if let Some(paths) = crate::pick_files() {
                 for p in paths {
                     let _ = s.commands.send(Command::PushFile(p));
                 }
+            }
+        }
+        if ui.button("⬆ Отправить папку…").clicked() {
+            if let Some(path) = crate::pick_folder() {
+                let _ = s.commands.send(Command::PushFile(path));
             }
         }
         if ui.button("📤 Буфер обмена → хост").clicked() {

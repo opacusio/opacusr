@@ -23,7 +23,7 @@ in polish, host-side ergonomics and enterprise niceties.
 | --- | --- | --- | --- | --- |
 | Screen streaming + remote input | ✅ | ✅ | ✅ | core (JPEG/H.264/AV1, adaptive quality) |
 | Multi-monitor select | ✅ | ✅ | ✅ | shipped (v0.3.0) |
-| File transfer | ✅ | ✅ | ✅ | shipped; drag-and-drop into the window + file pickers, both directions (v0.6.0 WIP; folder drops still open) |
+| File transfer | ✅ | ✅ | ✅ | shipped; drag-and-drop into the window + file pickers, both directions (v0.6.0 WIP); folder drops shipped too (v0.19.0 WIP — recursive tree transfer, proto v15 `rel_path`) |
 | Chat during session | ✅ | ✅ | ✅ | shipped |
 | Remote terminal/PTY | ✅ (PowerShell) | ➖ (TCP tunnel only) | ✅ | shipped (PTY) |
 | Clipboard sync | ✅ | ✅ | ✅ | shipped (echo-suppressed) |
@@ -69,7 +69,7 @@ in polish, host-side ergonomics and enterprise niceties.
 1. ~~Lock host input while a viewer is connected~~ — shipped in v0.5.0 (`--lock-input` / GUI checkbox, TeamViewer-style).
 2. ~~Address book: saved hosts (name → endpoints + ID), recent connections~~ — shipped in v0.6.0 WIP.
 3. ~~Session stats panel + fullscreen hotkeys~~ — shipped (M1 Session UX: one fullscreen switch, named presets, the stats panel with host-side EWMAs + live fps + the lost-frame counter).
-4. ~~Drag-and-drop files onto the viewer window~~ — shipped in v0.6.0 WIP (both directions + file pickers; folder drops still open).
+4. ~~Drag-and-drop files onto the viewer window~~ — shipped in v0.6.0 WIP (both directions + file pickers; folder drops followed in v0.19.0 WIP — the dropped folder walks into per-file pushes with tree positions, the receiver rebuilds the structure).
 
 **P1 — differentiating security/ops**
 
@@ -86,9 +86,9 @@ in polish, host-side ergonomics and enterprise niceties.
 12. ~~Mobile viewer (M4) — the biggest remaining platform gap~~ — shipped (Android viewer + phone-as-host on every release tag; iOS viewer + ReplayKit host as an unsigned IPA; TestFlight waits for the paid Apple Developer account).
 13. ~~Auto-update channel with in-app install~~ — shipped (check-on-start since v0.4.0; the opt-in SHA-256-verified download-and-swap completed the channel; Authenticode signing is the last hardening step).
 
-As of the 2026-12 refresh every P0/P1/P2 item above has shipped. What
-remains from the matrix: Wake-on-LAN, the dedicated process/task-control
-channel (list + kill), DnD folder drops, and the signing hardening
-(Authenticode for the update artifacts, TestFlight/App Store for iOS —
-both need paid signing infrastructure). Whiteboards and voice meetings
-stay deliberate non-goals.
+As of the 2026-12 refresh every P0/P1/P2 item above has shipped, and the
+folder-drop leftover closed too (v0.19.0 WIP). What remains from the
+matrix: Wake-on-LAN, the dedicated process/task-control channel (list +
+kill), and the signing hardening (Authenticode for the update artifacts,
+TestFlight/App Store for iOS — both need paid signing infrastructure).
+Whiteboards and voice meetings stay deliberate non-goals.

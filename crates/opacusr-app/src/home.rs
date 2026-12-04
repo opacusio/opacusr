@@ -502,6 +502,18 @@ fn own_machine_strip(ui: &mut Ui, app: &mut App) {
                     }
                 }
             }
+            if send_file
+                && ui
+                    .small_button("⬆ Папку зрителю")
+                    .on_hover_text("Зритель получит папку со всей структурой в свою папку загрузок")
+                    .clicked()
+            {
+                if let Some(path) = crate::pick_folder() {
+                    if let Some(tx) = app.host.as_ref().and_then(|h| h.commands.as_ref()) {
+                        let _ = tx.send(opacusr_agent::session::HostCommand::SendFile(path));
+                    }
+                }
+            }
             // Phone-as-host: start the MediaProjection consent flow ahead
             // of the first PC connection (once granted it survives until
             // the app dies, so later sessions start instantly). Pressing

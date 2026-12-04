@@ -533,6 +533,13 @@ pub struct SessionClient {
     settings: SessionSettings,
     events: mpsc::UnboundedSender<ClientEvent>,
     ft: FtEngine,
+    /// Folder drops queue their members here (path, rel path inside the
+    /// dropped folder): one file transfers at a time, each pump-completion
+    /// starts the next offer. Cancel flushes the whole queue.
+    push_queue: std::collections::VecDeque<(PathBuf, String)>,
+    /// The id of the currently-pushing folder member (`None` between
+    /// members and for plain single-file pushes).
+    folder_active: Option<u32>,
     next_chat_id: u64,
     next_ping: u64,
     ping_times: HashMap<u64, Instant>,
@@ -897,6 +904,8 @@ impl SessionClient {
             settings,
             events,
             ft: FtEngine::new(),
+            push_queue: Default::default(),
+            folder_active: None,
             next_chat_id: 1,
             next_ping: 1,
             ping_times: HashMap::new(),
@@ -1223,28 +1232,90 @@ impl SessionClient {
                 self.ping_times.insert(n, Instant::now());
                 Message::Ping(n)
             }
-            Command::PushFile(path) => match self.ft.start_push(&path) {
-                Ok(Message::FtOffer(offer)) => {
-                    let _ = self.events.send(ClientEvent::FtStarted {
-                        id: offer.id,
-                        name: offer.name.clone(),
-                        total: offer.size,
-                    });
-                    Message::FtOffer(offer)
+            Command::PushFile(path) => {
+                if path.is_dir() {
+                    // Folder drop (proto v15): walk the tree, queue every
+                    // file with its position inside the folder, start the
+                    // first one — each pump-completion pulls the next.
+                    match opacusr_transport::ft::walk_folder(&path) {
+                        Ok(files) if !files.is_empty() => {
+                            let mut it = files.into_iter();
+                            let (first_path, first_rel) = it.next().expect("non-empty");
+                            self.push_queue.extend(it);
+                            match self.ft.start_push_rel(&first_path, Some(&first_rel)) {
+                                Ok(Message::FtOffer(offer)) => {
+                                    self.folder_active = Some(offer.id);
+                                    let _ = self.events.send(ClientEvent::FtStarted {
+                                        id: offer.id,
+                                        name: offer
+                                            .rel_path
+                                            .clone()
+                                            .unwrap_or_else(|| offer.name.clone()),
+                                        total: offer.size,
+                                    });
+                                    Message::FtOffer(offer)
+                                }
+                                Ok(other) => other,
+                                Err(e) => {
+                                    self.push_queue.clear();
+                                    let _ = self.events.send(ClientEvent::FtFailed {
+                                        id: u32::MAX,
+                                        reason: e,
+                                    });
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            let _ = self.events.send(ClientEvent::FtFailed {
+                                id: u32::MAX,
+                                reason: format!("{}: в папке нет файлов", path.display()),
+                            });
+                            return Ok(true);
+                        }
+                        Err(e) => {
+                            let _ = self.events.send(ClientEvent::FtFailed {
+                                id: u32::MAX,
+                                reason: e,
+                            });
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    match self.ft.start_push(&path) {
+                        Ok(Message::FtOffer(offer)) => {
+                            let _ = self.events.send(ClientEvent::FtStarted {
+                                id: offer.id,
+                                name: offer.name.clone(),
+                                total: offer.size,
+                            });
+                            Message::FtOffer(offer)
+                        }
+                        Ok(other) => other,
+                        Err(e) => {
+                            let _ = self.events.send(ClientEvent::FtFailed {
+                                id: u32::MAX,
+                                reason: e,
+                            });
+                            return Ok(true);
+                        }
+                    }
                 }
-                Ok(other) => other,
-                Err(e) => {
-                    let _ = self.events.send(ClientEvent::FtFailed {
-                        id: u32::MAX,
-                        reason: e,
-                    });
-                    return Ok(true);
+            }
+            Command::CancelTransfer(id) => {
+                // Local side too: without this the engine keeps reading
+                // chunks nobody will ack, and a folder queue would keep
+                // pushing the rest of the tree.
+                self.ft.cancel_local(id);
+                if self.folder_active == Some(id) {
+                    self.folder_active = None;
+                    self.push_queue.clear();
                 }
-            },
-            Command::CancelTransfer(id) => Message::FtCancel(message::FtCancel {
-                id,
-                reason: "cancelled by user".into(),
-            }),
+                Message::FtCancel(message::FtCancel {
+                    id,
+                    reason: "cancelled by user".into(),
+                })
+            }
             Command::PrintAccept(id) => {
                 // Turn the pending offer into an assembler and tell the
                 // host to stream. No pending offer / stale id → ignore.
@@ -1395,10 +1466,64 @@ impl SessionClient {
     }
 
     async fn pump_outgoing(&mut self) -> Result<(), TransportError> {
-        for m in self.ft.pump() {
+        let msgs = self.ft.pump();
+        for m in msgs {
+            if let Message::FtComplete(c) = &m {
+                // The push landed (all chunks acked): tell the UI — it
+                // clears the per-file progress row.
+                let _ = self
+                    .events
+                    .send(ClientEvent::FtSentDone { id: c.id, ok: true });
+                if self.folder_active == Some(c.id) {
+                    self.folder_active = None;
+                }
+            }
             self.session.send_msg(&m).await?;
         }
+        // Folder queue: if the active member vanished (completed,
+        // rejected, cancelled, read error), start the next one.
+        if let Some(id) = self.folder_active {
+            if !self.ft.has_outgoing(id) {
+                self.folder_active = None;
+            }
+        }
+        if self.folder_active.is_none() {
+            self.start_next_queued().await?;
+        }
         Ok(())
+    }
+
+    /// Start the next queued folder-member push, if any. One unreadable
+    /// file must not kill the rest of the folder: broken members are
+    /// reported and skipped.
+    async fn start_next_queued(&mut self) -> Result<(), TransportError> {
+        loop {
+            let Some((path, rel)) = self.push_queue.pop_front() else {
+                return Ok(());
+            };
+            match self.ft.start_push_rel(&path, Some(&rel)) {
+                Ok(Message::FtOffer(offer)) => {
+                    self.folder_active = Some(offer.id);
+                    let _ = self.events.send(ClientEvent::FtStarted {
+                        id: offer.id,
+                        name: offer.rel_path.clone().unwrap_or_else(|| offer.name.clone()),
+                        total: offer.size,
+                    });
+                    self.session.send_msg(&Message::FtOffer(offer)).await?;
+                    return Ok(());
+                }
+                Ok(other) => {
+                    self.session.send_msg(&other).await?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = self.events.send(ClientEvent::FtFailed {
+                        id: u32::MAX,
+                        reason: e,
+                    });
+                }
+            }
+        }
     }
 
     /// Decode a region patch (proto v11) and composite it over the current

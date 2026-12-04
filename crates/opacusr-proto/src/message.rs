@@ -406,7 +406,12 @@ pub struct ChatMessage {
 }
 
 /// Sender → receiver: offer a file. `sha256` covers the whole file so the
-/// receiver can verify integrity on completion.
+/// receiver can verify integrity on completion. `rel_path` (proto v15)
+/// carries the file's position INSIDE a dropped folder — the receiver
+/// rebuilds the tree under its incoming directory; plain files send
+/// `None` and land flat, exactly like before. Every component is
+/// re-sanitized on receive, so a hostile `rel_path` cannot escape the
+/// incoming directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FtOffer {
     pub id: u32,
@@ -414,6 +419,7 @@ pub struct FtOffer {
     pub size: u64,
     pub chunk_size: u32,
     pub sha256: [u8; 32],
+    pub rel_path: Option<String>,
 }
 
 /// Receiver → sender: accept transfer, possibly resuming from `offset`.

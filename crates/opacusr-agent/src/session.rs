@@ -546,6 +546,11 @@ async fn run_session(
     // low recv_fps (an idle screen receives nothing on a perfect link).
     let mut sent_since_stats: u32 = 0;
     let mut ft = FtEngine::new();
+    // Folder sends queue their members here (path, rel path inside the
+    // dropped folder): one file transfers at a time, the advance check
+    // after every inbound message pulls the next offer.
+    let mut send_queue: std::collections::VecDeque<(PathBuf, String)> = Default::default();
+    let mut send_active: Option<u32> = None;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let mut terms: HashMap<u32, crate::pty::TermSession> = HashMap::new();
     #[allow(unused_mut)]
@@ -943,18 +948,58 @@ async fn run_session(
                             ));
                             continue;
                         }
-                        match ft.start_push(&path) {
-                            Ok(Message::FtOffer(offer)) => {
-                                let _ = events.send(HostEvent::Notice(format!(
-                                    "sending {} to the viewer…",
-                                    path.display()
-                                )));
-                                session.send_msg(&Message::FtOffer(offer)).await?;
+                        if path.is_dir() {
+                            // Folder send: walk the tree, queue every file
+                            // with its position inside the folder, start
+                            // the first one — the inbound-message advance
+                            // check pulls the rest.
+                            match opacusr_transport::ft::walk_folder(&path) {
+                                Ok(files) if !files.is_empty() => {
+                                    let mut it = files.into_iter();
+                                    let (p0, r0) = it.next().expect("non-empty");
+                                    send_queue.extend(it);
+                                    match ft.start_push_rel(&p0, Some(&r0)) {
+                                        Ok(Message::FtOffer(offer)) => {
+                                            send_active = Some(offer.id);
+                                            let _ = events.send(HostEvent::Notice(format!(
+                                                "sending {} to the viewer…",
+                                                r0
+                                            )));
+                                            session.send_msg(&Message::FtOffer(offer)).await?;
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            send_queue.clear();
+                                            let _ = events.send(HostEvent::Notice(format!(
+                                                "send file: {e}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    let _ = events
+                                        .send(HostEvent::Notice("в папке нет файлов".into()));
+                                }
+                                Err(e) => {
+                                    let _ = events
+                                        .send(HostEvent::Notice(format!("send file: {e}")));
+                                }
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                let _ =
-                                    events.send(HostEvent::Notice(format!("send file: {e}")));
+                        } else {
+                            match ft.start_push(&path) {
+                                Ok(Message::FtOffer(offer)) => {
+                                    let _ = events.send(HostEvent::Notice(format!(
+                                        "sending {} to the viewer…",
+                                        path.display()
+                                    )));
+                                    session.send_msg(&Message::FtOffer(offer)).await?;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    let _ = events.send(HostEvent::Notice(format!(
+                                        "send file: {e}"
+                                    )));
+                                }
                             }
                         }
                     }
@@ -1297,6 +1342,30 @@ async fn run_session(
                         // Our outgoing pushes advance after every message.
                         for r in ft.pump() {
                             session.send_msg(&r).await?;
+                        }
+                        // Folder send queue: when the active member
+                        // vanished (completed, rejected, cancelled, read
+                        // error), start the next queued file.
+                        if let Some(id) = send_active {
+                            if !ft.has_outgoing(id) {
+                                send_active = None;
+                            }
+                        }
+                        if send_active.is_none() {
+                            if let Some((path, rel)) = send_queue.pop_front() {
+                                match ft.start_push_rel(&path, Some(&rel)) {
+                                    Ok(Message::FtOffer(offer)) => {
+                                        send_active = Some(offer.id);
+                                        session.send_msg(&Message::FtOffer(offer)).await?;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        let _ = events.send(HostEvent::Notice(format!(
+                                            "send file: {e}"
+                                        )));
+                                    }
+                                }
+                            }
                         }
 
                         // Tunnel forwarding (all platforms; tokio TCP is

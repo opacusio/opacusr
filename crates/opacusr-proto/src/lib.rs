@@ -84,7 +84,16 @@ pub use signal::*;
 /// node's relay, not its own signaling endpoint's host. The strict
 /// proto-version handshake keeps pre-v14 peers from receiving the new
 /// field layout (bincode is not tolerant of struct widening).
-pub const PROTO_VERSION: u32 = 14;
+///
+/// v15 (0.19.0 WIP, folder drops): `FtOffer` gained a trailing optional
+/// `rel_path` — the file's position inside a dropped folder. The sender
+/// walks the folder and pushes every file with its relative path; the
+/// receiver rebuilds the tree under its incoming directory (every
+/// component re-sanitized, so a hostile path stays contained). Plain
+/// files send `None` and land flat like before. The struct widening is
+/// why the version bumps: bincode is not self-describing, pre-v15 peers
+/// fail the strict handshake before any payload is decoded.
+pub const PROTO_VERSION: u32 = 15;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";
