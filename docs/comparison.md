@@ -40,7 +40,7 @@ in polish, host-side ergonomics and enterprise niceties.
 | Connection history / session log | ✅ | ✅ | ➖ | partial — recent connections ride the address book (v0.6.0 WIP); the agent logs auth events (security.md); no per-session audit log |
 | Session stats panel (quality tier, loss) | ✅ | ✅ | ✅ | **shipped (M1 Session UX)** — host-side encode/capture EWMAs, live target fps, lost-frame counter; the «Соединение» transport row (v0.19.0 WIP) |
 | Fullscreen/hotkeys, quality presets | ✅ | ✅ | ✅ | **shipped (M1 Session UX)** — F11 + ⛶ drive one fullscreen switch; named presets |
-| Remote process/task control | ✅ (sysinfo) | ➖ | ➖ | still open (low priority) — a dedicated list+kill channel; the PTY terminal covers it interactively today |
+| Remote process/task control | ✅ (sysinfo) | ➖ | ✅ | shipped (v0.19.0 WIP, proto v16 — the «⚙ Процессы» panel: snapshot sorted CPU-descending (pid/name/CPU %/resident memory, cap 400) + two-step-confirmed kill (SIGKILL/TerminateProcess); view-only and mobile hosts refuse gracefully — mobile has no authority over other processes; a snapshot on request, not a live stream) |
 | Auto-update (in-app install) | ✅ | ✅ | ✅ | **shipped** — check-on-start (v0.4.0) + the opt-in SHA-256-verified download-and-swap (viewer banner button, `opacusr-agent update`); Authenticode signing remains the last hardening step |
 | Mobile client (view/control from phone) | ✅ | ✅ | ✅ | **shipped (M4)** — Android viewer + phone-as-host (APKs on every tag); iOS viewer + ReplayKit host (unsigned IPA; TestFlight = paid account) |
 | Multi-viewer observation | ✅ | paid tiers | ✅ | **shipped (M3)** — the `viewers` policy: single / observe (extras forced view-only) / multi=N |
@@ -87,8 +87,8 @@ in polish, host-side ergonomics and enterprise niceties.
 13. ~~Auto-update channel with in-app install~~ — shipped (check-on-start since v0.4.0; the opt-in SHA-256-verified download-and-swap completed the channel; Authenticode signing is the last hardening step).
 
 As of the 2026-12 refresh every P0/P1/P2 item above has shipped, and the
-folder-drop leftover closed too (v0.19.0 WIP). What remains from the
-matrix: Wake-on-LAN, the dedicated process/task-control channel (list +
-kill), and the signing hardening (Authenticode for the update artifacts,
-TestFlight/App Store for iOS — both need paid signing infrastructure).
-Whiteboards and voice meetings stay deliberate non-goals.
+folder-drop and process/task-control leftovers closed too (both v0.19.0
+WIP). What remains from the matrix: Wake-on-LAN and the signing
+hardening (Authenticode for the update artifacts, TestFlight/App Store
+for iOS — both need paid signing infrastructure). Whiteboards and voice
+meetings stay deliberate non-goals.

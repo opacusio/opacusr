@@ -685,6 +685,22 @@ pub enum Message {
     /// Either side: abort a print job (host timeout while the viewer
     /// decides, viewer refuses mid-stream, session teardown).
     PrintCancel(PrintCancel),
+
+    // --- process/task control (proto v16; appended last so bincode
+    // discriminants of every earlier variant stay stable) ---
+    /// Viewer → host: request a snapshot of the host's process list.
+    /// The host answers with one [`Message::ProcList`] (entries sorted by
+    /// CPU usage, capped). Desktop hosts only — mobile hosts answer with
+    /// `ok = false`.
+    ProcListRequest,
+    /// Host → viewer: the process-list snapshot, or a refusal (view-only
+    /// session, platform without process enumeration).
+    ProcList(ProcList),
+    /// Viewer → host: terminate a process by pid. The host answers with
+    /// one [`Message::ProcKillResult`]. Desktop hosts only.
+    ProcKill(ProcKill),
+    /// Host → viewer: the outcome of one kill attempt.
+    ProcKillResult(ProcKillResult),
 }
 
 /// Document format of a print job ([`PrintOffer`]). Drives the viewer's
@@ -789,6 +805,54 @@ pub struct HostStats {
     pub capture_ms: u32,
     /// fps the host's stream ticker runs at right now.
     pub target_fps: u8,
+}
+
+// --- process/task control (proto v16) ------------------------------------
+
+/// One row of the host's process list (proto v16, [`ProcList`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcEntry {
+    /// OS process id (the kill key, [`ProcKill`]).
+    pub pid: u32,
+    /// Process name as the OS reports it (not the full command line).
+    pub name: String,
+    /// CPU usage percent since the host's previous enumeration tick
+    /// (a fresh snapshot every request; can exceed 100 on multi-core
+    /// saturation by one process).
+    pub cpu: f32,
+    /// Resident memory in bytes (the OS pages actually held, not virtual).
+    pub memory: u64,
+}
+
+/// Host → viewer: the process-list snapshot ([`Message::ProcList`]).
+/// `ok = false` carries the refusal/error and an empty list — a view-only
+/// session, a mobile host (no process enumeration) or an enumeration
+/// failure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcList {
+    pub ok: bool,
+    pub error: Option<String>,
+    /// Sorted by CPU usage descending (name ascending as the tie-break),
+    /// capped at the host's row limit.
+    pub entries: Vec<ProcEntry>,
+}
+
+/// Viewer → host: terminate a process by pid ([`Message::ProcKill`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProcKill {
+    pub pid: u32,
+}
+
+/// Host → viewer: the outcome of one kill attempt
+/// ([`Message::ProcKillResult`]). Exactly one per [`ProcKill`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcKillResult {
+    pub pid: u32,
+    /// `true` = the OS accepted the kill request (SIGKILL /
+    /// TerminateProcess). The process may still take a moment to exit.
+    pub ok: bool,
+    /// "no such process", "refused by the OS", … when `ok = false`.
+    pub error: Option<String>,
 }
 
 impl Message {

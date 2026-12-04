@@ -16,6 +16,8 @@ pub mod launchd_service;
 pub mod print;
 pub mod printer;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod procs;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod pty;
 pub mod recording;
 pub mod service;

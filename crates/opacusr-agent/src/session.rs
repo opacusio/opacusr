@@ -1441,6 +1441,84 @@ async fn run_session(
                             _ => {}
                         }
 
+                        // Process/task control (proto v16). Desktop hosts
+                        // enumerate and kill — the enumeration takes ~1 s
+                        // (two sysinfo refreshes with a CPU delta window),
+                        // so it runs on a blocking thread and replies
+                        // through the outbound queue; the session loop
+                        // never stalls. Mobile hosts have no authority
+                        // over other processes: a graceful refusal.
+                        match &other {
+                            Message::ProcListRequest => {
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                {
+                                    let tx = out_tx.clone();
+                                    tokio::spawn(async move {
+                                        let (ok, error, entries) =
+                                            match crate::procs::list_processes() {
+                                                Ok(v) => (true, None, v),
+                                                Err(e) => (false, Some(e), Vec::new()),
+                                            };
+                                        let _ = tx.send(Message::ProcList(
+                                            message::ProcList { ok, error, entries },
+                                        ));
+                                    });
+                                }
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
+                                {
+                                    session
+                                        .send_msg(&Message::ProcList(message::ProcList {
+                                            ok: false,
+                                            error: Some("process control is desktop-only".into()),
+                                            entries: Vec::new(),
+                                        }))
+                                        .await?;
+                                }
+                            }
+                            Message::ProcKill(k) => {
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                {
+                                    let (ok, error) = match crate::procs::kill_process(k.pid) {
+                                        Ok(()) => (true, None),
+                                        Err(e) => (false, Some(e)),
+                                    };
+                                    let _ = events.send(HostEvent::Notice(format!(
+                                        "process kill pid {}: {}",
+                                        k.pid,
+                                        if ok {
+                                            "kill requested".to_string()
+                                        } else {
+                                            error.clone().unwrap_or_else(|| "failed".into())
+                                        }
+                                    )));
+                                    session
+                                        .send_msg(&Message::ProcKillResult(
+                                            message::ProcKillResult {
+                                                pid: k.pid,
+                                                ok,
+                                                error,
+                                            },
+                                        ))
+                                        .await?;
+                                }
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
+                                {
+                                    session
+                                        .send_msg(&Message::ProcKillResult(
+                                            message::ProcKillResult {
+                                                pid: k.pid,
+                                                ok: false,
+                                                error: Some(
+                                                    "process control is desktop-only".into(),
+                                                ),
+                                            },
+                                        ))
+                                        .await?;
+                                }
+                            }
+                            _ => {}
+                        }
+
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         match other {
                             Message::TermOpen(t) => {
@@ -1483,6 +1561,7 @@ async fn run_session(
                             }
                             _ => {}
                         }
+
                     }
                 }
             }
@@ -1536,6 +1615,24 @@ async fn reject_view_only(
                     id: t.id,
                     ok: false,
                     error: Some("view-only session: tunneling is disabled".into()),
+                }))
+                .await
+        }
+        Message::ProcListRequest => {
+            session
+                .send_msg(&Message::ProcList(message::ProcList {
+                    ok: false,
+                    error: Some("view-only session: process control is disabled".into()),
+                    entries: Vec::new(),
+                }))
+                .await
+        }
+        Message::ProcKill(k) => {
+            session
+                .send_msg(&Message::ProcKillResult(message::ProcKillResult {
+                    pid: k.pid,
+                    ok: false,
+                    error: Some("view-only session: process control is disabled".into()),
                 }))
                 .await
         }

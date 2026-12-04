@@ -93,7 +93,14 @@ pub use signal::*;
 /// files send `None` and land flat like before. The struct widening is
 /// why the version bumps: bincode is not self-describing, pre-v15 peers
 /// fail the strict handshake before any payload is decoded.
-pub const PROTO_VERSION: u32 = 15;
+///
+/// v16 (0.19.0 WIP, process/task control): four new `Message` variants
+/// (`ProcListRequest`/`ProcList`/`ProcKill`/`ProcKillResult`) give the
+/// viewer a remote list-and-kill view of the host's processes (the
+/// desktop-only sibling of the terminal channel). New enum variants shift
+/// bincode discriminants for the payloads that follow — pre-v16 peers
+/// fail the strict handshake before any payload is decoded.
+pub const PROTO_VERSION: u32 = 16;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";
@@ -309,5 +316,75 @@ mod tests {
             other => panic!("expected ClipboardImage, got {other:?}"),
         }
         assert_eq!(img.channel(), Channel::Control);
+    }
+
+    #[test]
+    fn process_channel_messages_round_trip_and_route_to_control() {
+        use crate::framing::{decode_message, encode_message};
+        use crate::message::{ProcEntry, ProcKill, ProcKillResult, ProcList};
+
+        // The unit request rides the wire as a bare discriminant.
+        let req = Message::ProcListRequest;
+        let back = decode_message(&encode_message(&req).unwrap()).unwrap();
+        assert!(matches!(back, Message::ProcListRequest));
+        assert_eq!(req.channel(), Channel::Control);
+
+        let list = Message::ProcList(ProcList {
+            ok: true,
+            error: None,
+            entries: vec![
+                ProcEntry {
+                    pid: 4321,
+                    name: "opacusr-agent".into(),
+                    cpu: 312.5,
+                    memory: 777 * 1024 * 1024,
+                },
+                ProcEntry {
+                    pid: 1,
+                    name: "init".into(),
+                    cpu: 0.0,
+                    memory: 4096,
+                },
+            ],
+        });
+        let back = decode_message(&encode_message(&list).unwrap()).unwrap();
+        match back {
+            Message::ProcList(l) => {
+                assert!(l.ok);
+                assert_eq!(l.entries.len(), 2);
+                assert_eq!(l.entries[0].pid, 4321);
+                assert_eq!(l.entries[0].name, "opacusr-agent");
+                assert_eq!(l.entries[0].cpu, 312.5);
+                assert_eq!(l.entries[0].memory, 777 * 1024 * 1024);
+                assert_eq!(l.entries[1].name, "init");
+            }
+            other => panic!("expected ProcList, got {other:?}"),
+        }
+        assert_eq!(list.channel(), Channel::Control);
+
+        let kill = Message::ProcKill(ProcKill { pid: 4321 });
+        let back = decode_message(&encode_message(&kill).unwrap()).unwrap();
+        match back {
+            Message::ProcKill(k) => assert_eq!(k.pid, 4321),
+            other => panic!("expected ProcKill, got {other:?}"),
+        }
+        assert_eq!(kill.channel(), Channel::Control);
+
+        let result = Message::ProcKillResult(ProcKillResult {
+            pid: 4321,
+            ok: false,
+            error: Some("refused by the OS".into()),
+        });
+        let back = decode_message(&encode_message(&result).unwrap()).unwrap();
+        match back {
+            Message::ProcKillResult(r) => {
+                assert_eq!(
+                    (r.pid, r.ok, r.error.as_deref()),
+                    (4321, false, Some("refused by the OS"))
+                );
+            }
+            other => panic!("expected ProcKillResult, got {other:?}"),
+        }
+        assert_eq!(result.channel(), Channel::Control);
     }
 }

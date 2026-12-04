@@ -114,8 +114,12 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
     // ---- right sidebar -----------------------------------------------------
     // Works in chrome-less mode too now: the floating quickbar menu
     // toggles the panels without leaving fullscreen.
-    let sidebar_open =
-        s.panel_chat || s.panel_files || s.panel_term || s.panel_stats || s.panel_tunnel;
+    let sidebar_open = s.panel_chat
+        || s.panel_files
+        || s.panel_term
+        || s.panel_procs
+        || s.panel_stats
+        || s.panel_tunnel;
     if sidebar_open {
         let mut side_rect = egui::Rect::NOTHING;
         egui::Panel::right("session_sidebar")
@@ -136,6 +140,10 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
                 }
                 if s.panel_term {
                     terminal_panel(ui, s);
+                    ui.separator();
+                }
+                if s.panel_procs {
+                    processes_panel(ui, s);
                     ui.separator();
                 }
                 if s.panel_tunnel {
@@ -295,6 +303,7 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
                 ("💬 Чат", &mut s.panel_chat, true),
                 ("📁 Файлы", &mut s.panel_files, true),
                 (">_ Терминал", &mut s.panel_term, true),
+                ("⚙ Процессы", &mut s.panel_procs, true),
                 ("⌨ Клавиши (Ctrl/F1/…)", &mut s.panel_keys, true),
                 ("📊 Статистика", &mut s.panel_stats, true),
                 ("🔗 Туннели", &mut s.panel_tunnel, s.tunnel_available),
@@ -491,6 +500,8 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
             .on_hover_text("Передача файлов");
         ui.toggle_value(&mut s.panel_term, ">_")
             .on_hover_text("Терминал хоста");
+        ui.toggle_value(&mut s.panel_procs, "⚙")
+            .on_hover_text("Процессы хоста (список + завершение)");
         ui.toggle_value(&mut s.panel_stats, "📊")
             .on_hover_text("Статистика");
         // egui 0.35: Response::enabled became a read-only method, so the
@@ -1456,7 +1467,7 @@ fn stats_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
     ui.label(
         egui::RichText::new(
             "F11 — во весь экран · Ctrl+Shift+P — пауза · Ctrl+Shift+D — отключиться\n\
-             Ctrl+Shift+C/F/T/S — чат / файлы / терминал / статистика",
+             Ctrl+Shift+C/F/T/O/S — чат / файлы / терминал / процессы / статистика",
         )
         .small()
         .weak(),
@@ -1719,6 +1730,135 @@ fn terminal_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
     if ui.button("Закрыть оболочку").clicked() {
         let _ = s.commands.send(Command::TermClose { id: 1 });
         s.term_open = false;
+    }
+}
+
+/// Resident-memory human format for the process rows:
+/// `4096` → `"4.0 КиБ"`, `781_000_000` → `"744.6 МиБ"` (1024-based, the
+/// way the OS reports resident sets).
+fn fmt_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= KIB * KIB * KIB {
+        format!("{:.1} ГиБ", b / (KIB * KIB * KIB))
+    } else if b >= KIB * KIB {
+        format!("{:.1} МиБ", b / (KIB * KIB))
+    } else {
+        format!("{:.1} КиБ", b / KIB)
+    }
+}
+
+/// Remote process/task-control panel (proto v16): the host's process
+/// list on demand (list) and a confirmed kill per row (kill). The
+/// snapshot is a request/reply pair — the host's enumeration takes ~1 s
+/// (two CPU-delta refreshes), so the refresh button is disabled until
+/// the reply lands. Kill is two-step: the row's «Завершить» only arms
+/// the confirmation block, the wire message fires from «Да, завершить».
+fn processes_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
+    ui.heading("⚙ Процессы хоста");
+    if s.view_only {
+        crate::hint(
+            ui,
+            "Сессия только для просмотра: управление процессами запрещено хостом.",
+        );
+        return;
+    }
+    ui.horizontal(|ui| {
+        let btn = ui.add_enabled(
+            !s.proc_requested,
+            egui::Button::new(if s.proc_requested {
+                "⏳ Обновление…"
+            } else {
+                "🔄 Обновить"
+            }),
+        );
+        if btn.clicked() {
+            s.proc_error = None;
+            s.proc_note = None;
+            s.proc_requested = true;
+            let _ = s.commands.send(Command::ProcListRequest);
+        }
+        if !s.proc_entries.is_empty() {
+            ui.weak(format!("процессов: {}", s.proc_entries.len()));
+        }
+    });
+    if let Some(err) = &s.proc_error {
+        ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("Хост: {err}"));
+    }
+    if let Some(note) = &s.proc_note {
+        ui.colored_label(egui::Color32::from_rgb(90, 200, 90), note);
+    }
+    // Armed kill: an inline confirmation right above the table (a
+    // floating window inside the sidebar panel fights the overlay
+    // layout). The armed row stays highlighted by the buttons below.
+    if let Some((pid, name)) = s.proc_pending_kill.clone() {
+        ui.colored_label(
+            egui::Color32::from_rgb(240, 170, 60),
+            format!("Завершить «{name}» (pid {pid})? Это нельзя отменить."),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Да, завершить").clicked() {
+                let _ = s.commands.send(Command::ProcKill(pid));
+                s.proc_note = Some(format!("pid {pid}: kill отправлен…"));
+                s.proc_pending_kill = None;
+            }
+            if ui.button("Отмена").clicked() {
+                s.proc_pending_kill = None;
+            }
+        });
+    } else if s.proc_entries.is_empty() && s.proc_error.is_none() {
+        crate::hint(
+            ui,
+            "Нажмите «Обновить»: хост пришлёт срез процессов (по нагрузке CPU).",
+        );
+    }
+    if !s.proc_entries.is_empty() {
+        ui.add(
+            egui::TextEdit::singleline(&mut s.proc_filter)
+                .hint_text("фильтр по имени или pid…")
+                .desired_width(ui.available_width()),
+        );
+        let filter = s.proc_filter.to_lowercase();
+        let shown = s.proc_entries.iter().filter(|e| {
+            filter.is_empty()
+                || e.name.to_lowercase().contains(&filter)
+                || e.pid.to_string().contains(&filter)
+        });
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                egui::Grid::new("proc_rows")
+                    .num_columns(5)
+                    .spacing([8.0, 3.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for e in shown {
+                            ui.monospace(format!("{:>6}", e.pid));
+                            let mut name = e.name.clone();
+                            if name.chars().count() > 28 {
+                                name = name.chars().take(27).collect::<String>() + "…";
+                            }
+                            ui.label(name);
+                            ui.monospace(format!("{:6.1}%", e.cpu));
+                            ui.monospace(fmt_bytes(e.memory));
+                            let row_pid = e.pid;
+                            let row_name = e.name.clone();
+                            if ui
+                                .small_button("Завершить")
+                                .on_hover_text("SIGKILL/TerminateProcess после подтверждения")
+                                .clicked()
+                            {
+                                s.proc_pending_kill = Some((row_pid, row_name));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        ui.label(
+            egui::RichText::new("CPU — % с последнего среза хоста; память — резидентная.")
+                .small()
+                .weak(),
+        );
     }
 }
 
@@ -2004,5 +2144,66 @@ mod tests {
             }
         }
         assert!(ever_painted, "stats panel with transport painted nothing");
+    }
+
+    /// The processes panel (proto v16): paints with a populated snapshot,
+    /// the filter narrows the rows, and the armed kill confirmation
+    /// renders before the wire message fires.
+    #[test]
+    fn processes_panel_renders_rows_filter_and_kill_confirm() {
+        use opacusr_proto::message::ProcEntry;
+
+        // The resident-memory format is human and 1024-based.
+        assert_eq!(fmt_bytes(4096), "4.0 КиБ");
+        assert_eq!(fmt_bytes(512 * 1024 * 1024), "512.0 МиБ");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024 * 1024), "3.0 ГиБ");
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = SessionHandle::new(cmd_tx, ev_rx);
+        s.panel_procs = true;
+        s.proc_entries = vec![
+            ProcEntry {
+                pid: 4321,
+                name: "chrome".into(),
+                cpu: 312.5,
+                memory: 512 * 1024 * 1024,
+            },
+            ProcEntry {
+                pid: 17,
+                name: "init".into(),
+                cpu: 0.0,
+                memory: 4096,
+            },
+        ];
+        let mut cfg = AgentConfig::default();
+
+        let ctx = egui::Context::default();
+        let mut ever_painted = false;
+        for _pass in 0..4 {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                session_ui(ui.ctx(), &mut s, &mut cfg);
+            });
+            if !out.shapes.is_empty() {
+                ever_painted = true;
+            }
+        }
+        assert!(ever_painted, "processes panel painted nothing");
+
+        // Pure rendering sends nothing on the wire (the list is
+        // requested only when the user clicks «Обновить», and the armed
+        // kill must not fire until «Да, завершить»).
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "rendering alone must not send commands"
+        );
+
+        // Arming the kill renders the confirmation and does NOT fire the
+        // wire message until the user confirms.
+        s.proc_pending_kill = Some((4321, "chrome".into()));
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            session_ui(ui.ctx(), &mut s, &mut cfg);
+        });
+        assert!(cmd_rx.try_recv().is_err(), "arming does not kill yet");
     }
 }

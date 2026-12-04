@@ -58,6 +58,12 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "ve
 portable-pty = { workspace = true }
 arboard = { workspace = true }
 audiopus = { workspace = true, optional = true }
+# Remote process/task control (proto v16, src/procs.rs). Desktop hosts
+# only — mobile hosts have no enumeration/kill authority over other
+# apps, so the channel answers ok=false there. default-features = false
+# keeps the dependency to the "system" feature (processes + cpu/memory;
+# no disks, no components, no networks).
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 
 # Audio capture. Windows uses WASAPI loopback directly (see src/audio.rs);
 # Unix/macOS go through cpal. Optional so hosts without ALSA dev headers

@@ -141,6 +141,14 @@ pub enum Command {
     TunnelStop {
         listen_port: u16,
     },
+    /// Remote process/task control (proto v16): request a fresh snapshot
+    /// of the host's process list. The host answers with one
+    /// `ClientEvent::ProcList` (desktop hosts; mobile/view-only answer
+    /// `ok = false`).
+    ProcListRequest,
+    /// Terminate a host process by pid (SIGKILL / TerminateProcess).
+    /// The host answers with one `ClientEvent::ProcKillResult`.
+    ProcKill(u32),
     Disconnect,
 }
 
@@ -312,6 +320,21 @@ pub enum ClientEvent {
         peer_id: String,
         target: String,
         direct: bool,
+    },
+    /// Host → viewer (proto v16): the process-list snapshot the
+    /// `Command::ProcListRequest` asked for — rows sorted CPU-descending,
+    /// capped; `ok = false` carries the refusal (view-only session,
+    /// mobile host, enumeration failure) instead of rows.
+    ProcList {
+        ok: bool,
+        error: Option<String>,
+        entries: Vec<message::ProcEntry>,
+    },
+    /// Host → viewer (proto v16): the outcome of a `Command::ProcKill`.
+    ProcKillResult {
+        pid: u32,
+        ok: bool,
+        error: Option<String>,
     },
     Closed(String),
 }
@@ -1389,6 +1412,8 @@ impl SessionClient {
                 Message::TermResize(message::TermResize { id, rows, cols })
             }
             Command::TermClose { id } => Message::TermClose(message::TermClose { id }),
+            Command::ProcListRequest => Message::ProcListRequest,
+            Command::ProcKill(pid) => Message::ProcKill(message::ProcKill { pid }),
             Command::TunnelListen {
                 listen_port,
                 target_host,
@@ -2054,6 +2079,20 @@ impl SessionClient {
                             let _ = e.writer.send(Vec::new());
                             let _ = self.events.send(ClientEvent::TunnelClosed { id: t.id });
                         }
+                    }
+                    Message::ProcList(p) => {
+                        let _ = self.events.send(ClientEvent::ProcList {
+                            ok: p.ok,
+                            error: p.error,
+                            entries: p.entries,
+                        });
+                    }
+                    Message::ProcKillResult(r) => {
+                        let _ = self.events.send(ClientEvent::ProcKillResult {
+                            pid: r.pid,
+                            ok: r.ok,
+                            error: r.error,
+                        });
                     }
                     _ => {}
                 }

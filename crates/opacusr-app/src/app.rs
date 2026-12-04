@@ -57,6 +57,25 @@ pub struct SessionHandle {
     pub panel_chat: bool,
     pub panel_files: bool,
     pub panel_term: bool,
+    /// Remote process/task-control side panel (proto v16: list + kill).
+    pub panel_procs: bool,
+    /// Last process-list snapshot (rows CPU-descending from the host).
+    pub proc_entries: Vec<opacusr_proto::message::ProcEntry>,
+    /// Refusal/error of the last snapshot request (`ok = false` reply or
+    /// a stale request) — rendered inside the processes panel.
+    pub proc_error: Option<String>,
+    /// One-shot outcome line of the last kill attempt («pid 4321
+    /// завершён» / the OS refusal).
+    pub proc_note: Option<String>,
+    /// `true` from a ProcListRequest until the reply arrives (the refresh
+    /// button spins/disables).
+    pub proc_requested: bool,
+    /// Kill confirmation pending: (pid, name) from the row's «Завершить»
+    /// button; a modal asks «точно?» before `Command::ProcKill` fires.
+    pub proc_pending_kill: Option<(u32, String)>,
+    /// Viewer-side filter applied to the snapshot rows (name/pid match,
+    /// case-insensitive).
+    pub proc_filter: String,
     /// TCP tunnel side panel (SSH-style local forwarding).
     pub panel_tunnel: bool,
     /// On-screen control-keys strip (Ctrl/Alt/Shift/Win + Esc/arrows/F1
@@ -202,6 +221,13 @@ impl SessionHandle {
             // (the «увеличь окно» report); it lives in the call menu now.
             panel_files: false,
             panel_term: false,
+            panel_procs: false,
+            proc_entries: Vec::new(),
+            proc_error: None,
+            proc_note: None,
+            proc_requested: false,
+            proc_pending_kill: None,
+            proc_filter: String::new(),
             panel_tunnel: false,
             panel_keys: false,
             sticky_mods: 0,
@@ -1855,6 +1881,25 @@ impl eframe::App for App {
                         sess.term_out.drain(..len - 128 * 1024);
                     }
                 }
+                ClientEvent::ProcList { ok, error, entries } => {
+                    sess.proc_requested = false;
+                    if ok {
+                        sess.proc_entries = entries;
+                        sess.proc_error = None;
+                    } else {
+                        sess.proc_entries.clear();
+                        sess.proc_error = Some(
+                            error.unwrap_or_else(|| "хост не ответил на запрос списка".into()),
+                        );
+                    }
+                }
+                ClientEvent::ProcKillResult { pid, ok, error } => {
+                    sess.proc_note = Some(if ok {
+                        format!("pid {pid}: kill отправлен — процесс завершается")
+                    } else {
+                        format!("pid {pid}: {}", error.unwrap_or_else(|| "ошибка".into()))
+                    });
+                }
                 ClientEvent::TunnelListening {
                     listen_port,
                     target_host,
@@ -2018,7 +2063,7 @@ impl eframe::App for App {
             }
             // Letter shortcuts are ignored while the user is typing.
             if ctx.memory(|m| m.focused().is_none()) {
-                let (d, p, c, f, t, s) = ctx.input(|i| {
+                let (d, p, c, f, t, s, o) = ctx.input(|i| {
                     let m = &i.modifiers;
                     let cs = m.ctrl && m.shift;
                     (
@@ -2028,6 +2073,9 @@ impl eframe::App for App {
                         cs && i.key_pressed(egui::Key::F),
                         cs && i.key_pressed(egui::Key::T),
                         cs && i.key_pressed(egui::Key::S),
+                        // O = prOcesses (P is pause — the two sit side by
+                        // side on the keyboard and in the hint line).
+                        cs && i.key_pressed(egui::Key::O),
                     )
                 });
                 if let Some(sess) = &mut self.session {
@@ -2046,6 +2094,9 @@ impl eframe::App for App {
                     }
                     if s {
                         sess.panel_stats = !sess.panel_stats;
+                    }
+                    if o {
+                        sess.panel_procs = !sess.panel_procs;
                     }
                 }
                 if d {
