@@ -1453,7 +1453,11 @@ async fn run_session(
                                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                                 {
                                     let tx = out_tx.clone();
-                                    tokio::spawn(async move {
+                                    // spawn_blocking: enumeration sleeps
+                                    // 600 ms inside the CPU delta window —
+                                    // blocking work never rides an async
+                                    // worker (see procs.rs).
+                                    tokio::task::spawn_blocking(move || {
                                         let (ok, error, entries) =
                                             match crate::procs::list_processes() {
                                                 Ok(v) => (true, None, v),
@@ -1532,7 +1536,10 @@ async fn run_session(
                                     let mac = w.mac.clone();
                                     let port = w.port;
                                     let bcast = w.bcast.clone();
-                                    tokio::spawn(async move {
+                                    // spawn_blocking: send_wol sleeps
+                                    // 100 ms between repeats — blocking
+                                    // work never rides an async worker.
+                                    tokio::task::spawn_blocking(move || {
                                         let (ok, error) = match crate::wol::send_wol(
                                             &mac,
                                             port,

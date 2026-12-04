@@ -162,6 +162,21 @@ impl FtEngine {
                 // incoming directory. Every component is re-sanitized, so
                 // even a hostile rel_path stays inside — a path that
                 // sanitizes to nothing falls back to the flat name.
+                // Concurrent-incoming cap: every accepted offer pins an
+                // open file handle + a record until FtComplete/FtCancel;
+                // an authenticated-but-hostile peer must not be able to
+                // pin unbounded handles with a stream of offers.
+                if self.incoming.len() >= MAX_INCOMING {
+                    events.push(FtEvent::Failed(
+                        offer.id,
+                        "too many concurrent incoming transfers".into(),
+                    ));
+                    out.push(Message::FtReject(FtReject {
+                        id: offer.id,
+                        reason: "too many concurrent transfers on the host".into(),
+                    }));
+                    return (out, events);
+                }
                 let (dir, fname) = match offer.rel_path.as_deref().and_then(sanitize_rel) {
                     Some(mut comps) => {
                         let fname = comps.pop().unwrap_or_default();
@@ -208,6 +223,25 @@ impl FtEngine {
             }
             Message::FtChunk(chunk) => {
                 if let Some(inc) = self.incoming.get_mut(&chunk.id) {
+                    // Size guard: an honest sender never exceeds the size
+                    // its own offer advertised (its read loop stops at
+                    // exactly that offset). Anything past it is hostile —
+                    // cancel instead of writing unbounded bytes to disk
+                    // (the FtComplete verification would discard the file
+                    // only AFTER the disk had already absorbed them).
+                    if inc.written + chunk.data.len() as u64 > inc.size {
+                        let id = inc.id;
+                        events.push(FtEvent::Failed(
+                            id,
+                            "peer sent more data than the offer advertised".into(),
+                        ));
+                        out.push(Message::FtCancel(FtCancel {
+                            id,
+                            reason: "data exceeds the offered size".into(),
+                        }));
+                        self.incoming.remove(&id);
+                        return (out, events);
+                    }
                     if chunk.seq == inc.next_seq {
                         let write_err = std::io::Write::write_all(&mut inc.file, &chunk.data).err();
                         if let Some(e) = write_err {
@@ -223,7 +257,24 @@ impl FtEngine {
                         inc.written += chunk.data.len() as u64;
                         inc.next_seq += 1;
                         // Drain buffered successors while they line up.
+                        // Each buffered chunk was size-checked at insert,
+                        // but `written` has moved since — re-check before
+                        // every write so the file never grows past the
+                        // offered size even through the buffer.
                         while let Some(data) = inc.buffer.remove(&inc.next_seq) {
+                            if inc.written + data.len() as u64 > inc.size {
+                                let id = inc.id;
+                                events.push(FtEvent::Failed(
+                                    id,
+                                    "peer sent more data than the offer advertised".into(),
+                                ));
+                                out.push(Message::FtCancel(FtCancel {
+                                    id,
+                                    reason: "data exceeds the offered size".into(),
+                                }));
+                                self.incoming.remove(&id);
+                                return (out, events);
+                            }
                             if let Err(e) = std::io::Write::write_all(&mut inc.file, &data) {
                                 let id = inc.id;
                                 events.push(FtEvent::Failed(id, format!("write: {e}")));
@@ -420,6 +471,12 @@ pub fn walk_folder(root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
 
 const WALK_MAX_DEPTH: usize = 32;
 const WALK_MAX_FILES: usize = 4096;
+
+/// How many incoming transfers may be open at once (each pins an open
+/// file handle + a record until FtComplete/FtCancel). Offers past this
+/// are rejected with FtReject — the honest sender retries later, the
+/// hostile one stops pinning handles.
+const MAX_INCOMING: usize = 8;
 
 fn walk_rec(
     dir: &Path,
@@ -798,6 +855,159 @@ mod tests {
         assert!(!engine.is_idle());
         engine.cancel_local(0);
         assert!(engine.is_idle());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hostile_offer(id: u32, size: u64) -> Message {
+        Message::FtOffer(FtOffer {
+            id,
+            name: format!("hostile-{id}.bin"),
+            size,
+            chunk_size: 4096,
+            sha256: [0xAB; 32],
+            rel_path: None,
+        })
+    }
+
+    /// A peer that streams past the size its own offer advertised gets
+    /// cancelled instead of writing unbounded bytes to disk — the guard
+    /// fires both on the direct in-order path and through the
+    /// out-of-order buffer (a chunk accepted at insert time can overflow
+    /// once `written` has moved past it).
+    #[test]
+    fn chunks_beyond_the_offered_size_cancel_the_transfer() {
+        let dir = std::env::temp_dir().join(format!("opacusr-oversize-{}", std::process::id()));
+        let inbox = dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let mut rx = FtEngine::new();
+
+        // In-order overflow: 4 offered, chunk 0 exactly fits, chunk 1
+        // overflows by one byte → cancel, record dropped.
+        let (replies, _) = rx.on_message(&hostile_offer(701, 4), &inbox, true);
+        assert!(matches!(
+            replies[0],
+            Message::FtAccept(FtAccept { id: 701, .. })
+        ));
+        let (replies, events) = rx.on_message(
+            &Message::FtChunk(FtChunk {
+                id: 701,
+                seq: 0,
+                data: vec![0u8; 4],
+            }),
+            &inbox,
+            true,
+        );
+        assert!(
+            matches!(replies[0], Message::FtAck(_)),
+            "the fitting chunk acks"
+        );
+        assert!(
+            matches!(events[..], [FtEvent::Progress(701, 4, 4)]),
+            "progress, no failure"
+        );
+        let (replies, events) = rx.on_message(
+            &Message::FtChunk(FtChunk {
+                id: 701,
+                seq: 1,
+                data: vec![1u8; 1],
+            }),
+            &inbox,
+            true,
+        );
+        assert!(
+            matches!(replies[0], Message::FtCancel(FtCancel { id: 701, .. })),
+            "the overflowing chunk is cancelled"
+        );
+        assert!(events.iter().any(|e| matches!(e, FtEvent::Failed(701, _))));
+        // The record is gone: further chunks for the dead id are ignored.
+        let (replies, _) = rx.on_message(
+            &Message::FtChunk(FtChunk {
+                id: 701,
+                seq: 2,
+                data: vec![2u8; 1],
+            }),
+            &inbox,
+            true,
+        );
+        assert!(replies.is_empty());
+        assert!(rx.is_idle());
+
+        // Overflow through the buffer: 6 offered; seq 1 (3 bytes) buffers
+        // while written is 0, then seq 0 (5 bytes) writes past — the drain
+        // must re-check before writing the buffered chunk.
+        let (replies, _) = rx.on_message(&hostile_offer(702, 6), &inbox, true);
+        assert!(matches!(
+            replies[0],
+            Message::FtAccept(FtAccept { id: 702, .. })
+        ));
+        let (replies, _) = rx.on_message(
+            &Message::FtChunk(FtChunk {
+                id: 702,
+                seq: 1,
+                data: vec![0u8; 3],
+            }),
+            &inbox,
+            true,
+        );
+        // Out-of-order: re-ack of the current position, nothing cancelled.
+        assert!(matches!(replies[0], Message::FtAck(_)));
+        let (replies, events) = rx.on_message(
+            &Message::FtChunk(FtChunk {
+                id: 702,
+                seq: 0,
+                data: vec![1u8; 5],
+            }),
+            &inbox,
+            true,
+        );
+        assert!(
+            matches!(replies[0], Message::FtCancel(FtCancel { id: 702, .. })),
+            "the buffer drain must not push the file past the offered size"
+        );
+        assert!(events.iter().any(|e| matches!(e, FtEvent::Failed(702, _))));
+        assert!(rx.is_idle());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent incoming transfers are capped: every accepted offer
+    /// pins an open file handle until completion, so a hostile stream of
+    /// offers must not pin unbounded handles. Offers past the cap get an
+    /// FtReject, the already-accepted ones keep working.
+    #[test]
+    fn concurrent_incoming_offers_are_capped() {
+        let dir = std::env::temp_dir().join(format!("opacusr-incoming-cap-{}", std::process::id()));
+        let inbox = dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let mut rx = FtEngine::new();
+
+        for id in 0..MAX_INCOMING {
+            let (replies, _) = rx.on_message(&hostile_offer(id as u32, 16), &inbox, true);
+            assert!(
+                matches!(replies[0], Message::FtAccept(_)),
+                "offer {id} must be accepted (slot {id} of {MAX_INCOMING})"
+            );
+        }
+        // One past the cap: rejected, no record created.
+        let (replies, events) = rx.on_message(&hostile_offer(9_999, 16), &inbox, true);
+        assert!(
+            matches!(replies[0], Message::FtReject(FtReject { id: 9_999, .. })),
+            "the offer past the cap is rejected"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, FtEvent::Failed(9_999, _))));
+        // The engine still answers for the accepted transfers: chunk 0 of
+        // slot 0 writes and acks normally.
+        let (replies, _) = rx.on_message(
+            &Message::FtChunk(FtChunk {
+                id: 0,
+                seq: 0,
+                data: vec![7u8; 16],
+            }),
+            &inbox,
+            true,
+        );
+        assert!(matches!(replies[0], Message::FtAck(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

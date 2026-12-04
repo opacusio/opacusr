@@ -5740,7 +5740,6 @@ dependencies = [
 name = "opacusr-transport"
 version = "0.18.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.23.1",
  "bincode 2.0.1",

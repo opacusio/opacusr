@@ -34,7 +34,6 @@ opacusr-input = { path = "crates/opacusr-input" }
 opacusr-agent = { path = "crates/opacusr-agent", default-features = false }
 opacusr-client = { path = "crates/opacusr-client", default-features = false }
 opacusr-app = { path = "crates/opacusr-app" }
-opacusr-ios-broadcast = { path = "crates/opacusr-ios-broadcast" }
 opacusr-libp2p = { path = "crates/opacusr-libp2p" }
 # default-features = false: members opt into ACME explicitly — only the
 # standalone opacusr-server binary builds the `acme` feature (its own
