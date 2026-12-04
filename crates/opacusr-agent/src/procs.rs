@@ -33,6 +33,17 @@ const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(600);
 /// descending (name ascending as the tie-break), capped at
 /// [`PROC_LIST_CAP`]. `Err` only when the OS refuses to enumerate at all.
 pub fn list_processes() -> Result<Vec<ProcEntry>, String> {
+    let mut all = enumerate_sorted()?;
+    all.truncate(PROC_LIST_CAP);
+    Ok(all)
+}
+
+/// The FULL sorted enumeration (no cap) — what [`list_processes`] truncates
+/// for the wire. Private; the tests use it to assert properties the cap
+/// must not obscure (an idle test process is a legitimate truncation
+/// victim on a >400-process runner — macOS CI carries that many, which is
+/// exactly why CI 47264489435 attempt 1 died).
+fn enumerate_sorted() -> Result<Vec<ProcEntry>, String> {
     let mut sys = System::new();
     // First pass establishes the CPU baseline; sysinfo needs two refreshes
     // separated by its minimum interval for cpu_usage() to mean anything.
@@ -59,7 +70,6 @@ pub fn list_processes() -> Result<Vec<ProcEntry>, String> {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
     });
-    entries.truncate(PROC_LIST_CAP);
     Ok(entries)
 }
 
@@ -89,44 +99,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_includes_the_running_process_sorted_by_cpu() {
-        // Burn one core for the whole enumeration window (~1.3 s): the
-        // CPU-delta field then puts our process at the TOP of the
-        // snapshot. Without this the row is a legitimate truncation
-        // victim on a >400-process runner (macOS CI carries that many)
-        // whenever the test binary idles at ~0% during the window —
-        // CI run 47264489435 attempt 1 died exactly there.
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let spin = {
-            let stop = std::sync::Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut acc = 0u64;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    acc = acc.wrapping_add(std::hint::black_box(7)).wrapping_mul(3);
-                }
-                std::hint::black_box(acc);
-            })
-        };
-        let entries = list_processes().expect("enumeration works on a CI runner");
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        spin.join().expect("the spinner joins");
-
+    fn full_enumeration_includes_the_running_process_sorted_by_cpu() {
+        // The FULL list, not the wire snapshot: the 400-row cap would
+        // legitimately drop an idle row on a >400-process runner (macOS
+        // CI carries that many — CI 47264489435 attempt 1 died exactly
+        // there, and a CPU-spinner cannot reliably save the row there).
+        // On the untruncated list the running process MUST be present:
+        // it is alive, and every pid the OS lists lands in the snapshot.
+        let entries = enumerate_sorted().expect("enumeration works on a CI runner");
         assert!(
             entries.len() > 1,
             "a CI runner carries more than one process, got {}",
             entries.len()
         );
-        assert!(
-            entries.len() <= PROC_LIST_CAP,
-            "the snapshot must not exceed the cap, got {}",
-            entries.len()
-        );
-        // Our process burned a full core during the CPU window, so it
-        // sorts into the top rows — the snapshot must contain it.
         let me = std::process::id();
         assert!(
             entries.iter().any(|e| e.pid == me),
-            "the running test process (pid {me}) is missing from the snapshot"
+            "the running test process (pid {me}) is missing from the full enumeration"
         );
         // CPU-descending (name-ascending tie-break).
         for w in entries.windows(2) {
@@ -139,6 +128,24 @@ mod tests {
             entries.iter().all(|e| !e.name.is_empty()),
             "every row carries a process name"
         );
+    }
+
+    #[test]
+    fn wire_list_is_capped_and_still_sorted() {
+        // The wire contract: no more than PROC_LIST_CAP rows, same
+        // ordering invariant end-to-end.
+        let entries = list_processes().expect("enumeration works on a CI runner");
+        assert!(
+            entries.len() <= PROC_LIST_CAP,
+            "the snapshot must not exceed the cap, got {}",
+            entries.len()
+        );
+        for w in entries.windows(2) {
+            let a = &w[0];
+            let b = &w[1];
+            let ordered = a.cpu > b.cpu || (a.cpu == b.cpu && a.name <= b.name);
+            assert!(ordered, "rows out of order: {a:?} then {b:?}");
+        }
     }
 
     #[test]
