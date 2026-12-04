@@ -32,6 +32,12 @@ pub struct Contact {
     pub favorite: bool,
     /// Unix seconds of the last successful connection.
     pub last_used: Option<u64>,
+    /// The device's NIC MAC for Wake-on-LAN (proto v17), normalized to
+    /// lowercase `aa:bb:cc:dd:ee:ff` by [`AddressBook::set_wol_mac`].
+    /// The session's ⚡ panel offers it as a quick-pick (the packet must
+    /// be broadcast by an AWAKE agent on this device's network). `None`
+    /// = the MAC was never stored — the panel takes free-form input.
+    pub wol_mac: Option<String>,
 }
 
 impl Default for Contact {
@@ -43,6 +49,7 @@ impl Default for Contact {
             endpoint: None,
             favorite: false,
             last_used: None,
+            wol_mac: None,
         }
     }
 }
@@ -236,6 +243,34 @@ impl AddressBook {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Store (or clear) the contact's Wake-on-LAN MAC — the target NIC
+    /// the ⚡ panel offers for this device. `Some` must be a valid MAC
+    /// in any [`opacusr_proto::message::parse_mac`] spelling; it is
+    /// normalized to lowercase `aa:bb:cc:dd:ee:ff` before storage.
+    /// `None` = forget. `false` = no such contact or a malformed MAC.
+    pub fn set_wol_mac(&mut self, id: &str, mac: Option<&str>) -> bool {
+        let Some(c) = self.contacts.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        let Some(raw) = mac else {
+            c.wol_mac = None;
+            return true;
+        };
+        match opacusr_proto::message::parse_mac(raw) {
+            Ok(bytes) => {
+                c.wol_mac = Some(
+                    bytes
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(":"),
+                );
+                true
+            }
+            Err(_) => false,
         }
     }
 

@@ -1516,6 +1516,46 @@ async fn run_session(
                                         .await?;
                                 }
                             }
+                            // Wake-on-LAN relay (proto v17). Three small
+                            // broadcast datagrams with 100 ms pauses —
+                            // the send runs on a blocking thread and
+                            // replies through the outbound queue; the
+                            // session loop never stalls. Mobile hosts
+                            // stay out of the relay business: the same
+                            // graceful refusal the process channel
+                            // gives.
+                            Message::WolSend(w) => {
+                                let _ = &w;
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                {
+                                    let tx = out_tx.clone();
+                                    let mac = w.mac.clone();
+                                    let port = w.port;
+                                    let bcast = w.bcast.clone();
+                                    tokio::spawn(async move {
+                                        let (ok, error) = match crate::wol::send_wol(
+                                            &mac,
+                                            port,
+                                            bcast.as_deref(),
+                                        ) {
+                                            Ok(()) => (true, None),
+                                            Err(e) => (false, Some(e)),
+                                        };
+                                        let _ = tx.send(Message::WolResult(
+                                            message::WolResult { ok, error },
+                                        ));
+                                    });
+                                }
+                                #[cfg(any(target_os = "android", target_os = "ios"))]
+                                {
+                                    session
+                                        .send_msg(&Message::WolResult(message::WolResult {
+                                            ok: false,
+                                            error: Some("wake-on-LAN is desktop-only".into()),
+                                        }))
+                                        .await?;
+                                }
+                            }
                             _ => {}
                         }
 
@@ -1633,6 +1673,14 @@ async fn reject_view_only(
                     pid: k.pid,
                     ok: false,
                     error: Some("view-only session: process control is disabled".into()),
+                }))
+                .await
+        }
+        Message::WolSend(_) => {
+            session
+                .send_msg(&Message::WolResult(message::WolResult {
+                    ok: false,
+                    error: Some("view-only session: wake-on-LAN is disabled".into()),
                 }))
                 .await
         }

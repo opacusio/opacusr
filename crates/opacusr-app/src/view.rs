@@ -118,6 +118,7 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
         || s.panel_files
         || s.panel_term
         || s.panel_procs
+        || s.panel_wol
         || s.panel_stats
         || s.panel_tunnel;
     if sidebar_open {
@@ -144,6 +145,10 @@ pub fn session_ui(ctx: &Context, s: &mut SessionHandle, cfg: &mut AgentConfig) {
                 }
                 if s.panel_procs {
                     processes_panel(ui, s);
+                    ui.separator();
+                }
+                if s.panel_wol {
+                    wol_panel(ui, s);
                     ui.separator();
                 }
                 if s.panel_tunnel {
@@ -304,6 +309,7 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
                 ("📁 Файлы", &mut s.panel_files, true),
                 (">_ Терминал", &mut s.panel_term, true),
                 ("⚙ Процессы", &mut s.panel_procs, true),
+                ("⚡ Wake-on-LAN", &mut s.panel_wol, true),
                 ("⌨ Клавиши (Ctrl/F1/…)", &mut s.panel_keys, true),
                 ("📊 Статистика", &mut s.panel_stats, true),
                 ("🔗 Туннели", &mut s.panel_tunnel, s.tunnel_available),
@@ -502,6 +508,8 @@ fn session_toolbar(ui: &mut egui::Ui, s: &mut SessionHandle, cfg: &mut AgentConf
             .on_hover_text("Терминал хоста");
         ui.toggle_value(&mut s.panel_procs, "⚙")
             .on_hover_text("Процессы хоста (список + завершение)");
+        ui.toggle_value(&mut s.panel_wol, "⚡")
+            .on_hover_text("Wake-on-LAN (разбудить машину в сети хоста)");
         ui.toggle_value(&mut s.panel_stats, "📊")
             .on_hover_text("Статистика");
         // egui 0.35: Response::enabled became a read-only method, so the
@@ -659,6 +667,8 @@ fn fullscreen_overlays(
                             ("⌨ Клавиши (Ctrl/F1/…)", &mut s.panel_keys),
                             ("💬 Чат", &mut s.panel_chat),
                             ("📁 Файлы", &mut s.panel_files),
+                            ("⚙ Процессы", &mut s.panel_procs),
+                            ("⚡ Wake-on-LAN", &mut s.panel_wol),
                             ("📊 Статистика", &mut s.panel_stats),
                         ] {
                             if ui.toggle_value(flag, label).clicked() {
@@ -1862,6 +1872,180 @@ fn processes_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
     }
 }
 
+/// Wake-on-LAN relay panel (proto v17): the connected host broadcasts
+/// a magic packet on ITS network — the way to wake a sleeping machine
+/// that sits next to an awake host (routers do not forward layer-2
+/// broadcast, so this never works «over the internet»). The MAC comes
+/// free-form or from the address book (contacts carry it via the ⚡
+/// editor on the home screen); the same book is the save target.
+fn wol_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
+    ui.heading("⚡ Wake-on-LAN");
+    if s.view_only {
+        crate::hint(
+            ui,
+            "Сессия только для просмотра: хост не отправляет пакеты по запросу зрителя.",
+        );
+        return;
+    }
+    crate::hint(
+        ui,
+        "Хост разошлёт magic packet в СВОЕЙ сети — разбудит уснувшую машину рядом с хостом. Пробуждение работает, если на ней включён Wake-on-LAN в BIOS/UEFI.",
+    );
+
+    // Quick-pick: contacts that carry a stored MAC (label + mac).
+    let picks: Vec<(String, String)> = s
+        .wol_contacts
+        .iter()
+        .filter_map(|c| {
+            let mac = c.wol_mac.as_ref()?;
+            Some((c.label.clone(), mac.clone()))
+        })
+        .collect();
+    if !picks.is_empty() {
+        egui::ComboBox::from_id_salt("wol_pick")
+            .selected_text("MAC из контактов…")
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (label, mac) in &picks {
+                    let mac = mac.clone();
+                    if ui
+                        .selectable_label(false, format!("{label}  ({mac})"))
+                        .clicked()
+                    {
+                        s.wol_mac = mac;
+                    }
+                }
+            });
+    }
+
+    egui::Grid::new("wol_form")
+        .num_columns(2)
+        .spacing([8.0, 3.0])
+        .show(ui, |ui| {
+            ui.label("MAC");
+            ui.add(
+                egui::TextEdit::singleline(&mut s.wol_mac)
+                    .hint_text("aa:bb:cc:dd:ee:ff (или aa-bb-… / без разделителей)")
+                    .desired_width(ui.available_width()),
+            );
+            ui.end_row();
+            ui.label("Порт UDP");
+            ui.add(
+                egui::TextEdit::singleline(&mut s.wol_port)
+                    .hint_text("9")
+                    .desired_width(120.0),
+            );
+            ui.end_row();
+            ui.label("Широковещательный адрес");
+            ui.add(
+                egui::TextEdit::singleline(&mut s.wol_bcast)
+                    .hint_text("необязат., напр. 192.168.1.255")
+                    .desired_width(120.0),
+            );
+            ui.end_row();
+        });
+
+    let mac_ok = opacusr_proto::message::parse_mac(&s.wol_mac).is_ok();
+    let port_ok = s.wol_port.trim().is_empty() || s.wol_port.trim().parse::<u16>().is_ok();
+    let bcast_ok =
+        s.wol_bcast.trim().is_empty() || s.wol_bcast.trim().parse::<std::net::Ipv4Addr>().is_ok();
+    ui.horizontal(|ui| {
+        let can_send = mac_ok && port_ok && bcast_ok && !s.wol_requested;
+        let btn = ui.add_enabled(
+            can_send,
+            egui::Button::new(if s.wol_requested {
+                "⏳ Отправка…"
+            } else {
+                "⚡ Разбудить"
+            }),
+        );
+        if btn.clicked() {
+            let port = if s.wol_port.trim().is_empty() {
+                0
+            } else {
+                s.wol_port.trim().parse::<u16>().unwrap_or(0)
+            };
+            let bcast = {
+                let b = s.wol_bcast.trim().to_string();
+                if b.is_empty() {
+                    None
+                } else {
+                    Some(b)
+                }
+            };
+            s.wol_requested = true;
+            s.wol_note = None;
+            let mac = s.wol_mac.trim().to_string();
+            let _ = s.commands.send(Command::WolSend { mac, port, bcast });
+        }
+        if !mac_ok && !s.wol_mac.trim().is_empty() {
+            ui.weak("MAC не распознан — ждали aa:bb:cc:dd:ee:ff.");
+        }
+        if !port_ok {
+            ui.weak("Порт — число 1–65535.");
+        }
+        if !bcast_ok {
+            ui.weak("Адрес — IPv4 вида 192.168.1.255.");
+        }
+    });
+    if let Some((ok, text)) = &s.wol_note {
+        if *ok {
+            ui.colored_label(egui::Color32::from_rgb(90, 200, 90), text);
+        } else {
+            ui.colored_label(egui::Color32::from_rgb(230, 80, 80), text);
+        }
+    }
+
+    // Remember the MAC: the panel arms a (contact, mac) pair, the live
+    // address book applies it (App::update — same flag pattern as the
+    // disconnect request). Any contact can hold the MAC: it belongs to
+    // the DEVICE, not to the route used to reach it.
+    if !s.wol_contacts.is_empty() {
+        ui.separator();
+        ui.weak("Запомнить этот MAC в адресной книге:");
+        let selected = s
+            .wol_save_pick
+            .as_ref()
+            .and_then(|id| s.wol_contacts.iter().find(|c| c.id == *id))
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| "выбрать контакт…".into());
+        egui::ComboBox::from_id_salt("wol_save_pick")
+            .selected_text(selected)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for c in &s.wol_contacts {
+                    if ui
+                        .selectable_label(
+                            s.wol_save_pick.as_deref() == Some(c.id.as_str()),
+                            c.label.clone(),
+                        )
+                        .clicked()
+                    {
+                        s.wol_save_pick = Some(c.id.clone());
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            let can_save = mac_ok && s.wol_save_pick.is_some();
+            if ui
+                .add_enabled(can_save, egui::Button::new("💾 Сохранить MAC в контакт"))
+                .clicked()
+            {
+                let id = s.wol_save_pick.clone().unwrap_or_default();
+                let mac = opacusr_proto::message::parse_mac(&s.wol_mac)
+                    .map(|b| {
+                        b.iter()
+                            .map(|x| format!("{x:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(":")
+                    })
+                    .unwrap_or_default();
+                s.wol_save_to = Some((id, mac));
+            }
+        });
+    }
+}
+
 fn tunnel_panel(ui: &mut egui::Ui, s: &mut SessionHandle) {
     ui.heading("🔗 TCP-туннели");
     if !s.tunnel_available {
@@ -2205,5 +2389,53 @@ mod tests {
             session_ui(ui.ctx(), &mut s, &mut cfg);
         });
         assert!(cmd_rx.try_recv().is_err(), "arming does not kill yet");
+    }
+
+    /// The WoL panel (proto v17): paints the form, refuses to consider a
+    /// malformed MAC sendable (rendering alone never touches the wire),
+    /// and surfaces the quick-pick + save rows from the address-book
+    /// snapshot.
+    #[test]
+    fn wol_panel_renders_form_and_gates_the_send_on_a_valid_mac() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = SessionHandle::new(cmd_tx, ev_rx);
+        s.panel_wol = true;
+        s.wol_mac = "aa:bb:cc:dd:ee".into(); // five groups — refused
+        s.wol_contacts = vec![opacusr_client::addressbook::Contact {
+            label: "домашний ПК".into(),
+            wol_mac: Some("11:22:33:44:55:66".into()),
+            ..Default::default()
+        }];
+        let mut cfg = AgentConfig::default();
+
+        let ctx = egui::Context::default();
+        let mut ever_painted = false;
+        for _pass in 0..4 {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                session_ui(ui.ctx(), &mut s, &mut cfg);
+            });
+            if !out.shapes.is_empty() {
+                ever_painted = true;
+            }
+        }
+        assert!(ever_painted, "wol panel painted nothing");
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "a malformed MAC must never reach the wire"
+        );
+
+        // A valid MAC (typed or picked) still fires nothing by itself —
+        // the button needs a real click, which headless rendering does
+        // not synthesize; the wire shape is covered by the proto
+        // roundtrip and the agent's loopback delivery test.
+        s.wol_mac = "aa:bb:cc:dd:ee:ff".into();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            session_ui(ui.ctx(), &mut s, &mut cfg);
+        });
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "rendering a valid form must not send either"
+        );
     }
 }

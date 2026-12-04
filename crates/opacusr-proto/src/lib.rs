@@ -100,7 +100,13 @@ pub use signal::*;
 /// desktop-only sibling of the terminal channel). New enum variants shift
 /// bincode discriminants for the payloads that follow — pre-v16 peers
 /// fail the strict handshake before any payload is decoded.
-pub const PROTO_VERSION: u32 = 16;
+///
+/// v17 (0.19.0 WIP, Wake-on-LAN relay): two new `Message` variants
+/// (`WolSend`/`WolResult`) let the viewer ask the connected host to
+/// broadcast a magic packet on ITS network. New enum variants shift
+/// bincode discriminants for the payloads that follow — pre-v17 peers
+/// fail the strict handshake before any payload is decoded.
+pub const PROTO_VERSION: u32 = 17;
 
 /// Application name used in handshakes and logs.
 pub const APP_NAME: &str = "OpacusR";
@@ -386,5 +392,79 @@ mod tests {
             other => panic!("expected ProcKillResult, got {other:?}"),
         }
         assert_eq!(result.channel(), Channel::Control);
+    }
+
+    #[test]
+    fn wol_messages_round_trip_and_route_to_control() {
+        use crate::framing::{decode_message, encode_message};
+        use crate::message::{WolResult, WolSend};
+
+        let send = Message::WolSend(WolSend {
+            mac: "AA-BB-CC-DD-EE-FF".into(),
+            port: 9,
+            bcast: Some("192.168.1.255".into()),
+        });
+        let back = decode_message(&encode_message(&send).unwrap()).unwrap();
+        match back {
+            Message::WolSend(w) => {
+                assert_eq!(w.mac, "AA-BB-CC-DD-EE-FF");
+                assert_eq!(w.port, 9);
+                assert_eq!(w.bcast.as_deref(), Some("192.168.1.255"));
+            }
+            other => panic!("expected WolSend, got {other:?}"),
+        }
+        assert_eq!(send.channel(), Channel::Control);
+
+        let none = Message::WolSend(WolSend {
+            mac: "aabbccddeeff".into(),
+            port: 0,
+            bcast: None,
+        });
+        let back = decode_message(&encode_message(&none).unwrap()).unwrap();
+        match back {
+            Message::WolSend(w) => {
+                assert_eq!(w.mac, "aabbccddeeff");
+                assert_eq!(w.port, 0);
+                assert!(w.bcast.is_none());
+            }
+            other => panic!("expected WolSend, got {other:?}"),
+        }
+
+        let result = Message::WolResult(WolResult {
+            ok: false,
+            error: Some("bad MAC address \"nope\" — expected aa:bb:cc:dd:ee:ff".into()),
+        });
+        let back = decode_message(&encode_message(&result).unwrap()).unwrap();
+        match back {
+            Message::WolResult(r) => {
+                assert!(!r.ok);
+                assert_eq!(
+                    r.error.as_deref(),
+                    Some("bad MAC address \"nope\" — expected aa:bb:cc:dd:ee:ff")
+                );
+            }
+            other => panic!("expected WolResult, got {other:?}"),
+        }
+        assert_eq!(result.channel(), Channel::Control);
+    }
+
+    #[test]
+    fn parse_mac_accepts_the_documented_spellings_and_refuses_the_rest() {
+        use crate::message::parse_mac;
+
+        // The three spellings, mixed case — same six bytes.
+        let expect = [0xAAu8, 0x0B, 0x2C, 0xDD, 0x0E, 0xFF];
+        assert_eq!(parse_mac("aa:0b:2c:dd:0e:ff"), Ok(expect));
+        assert_eq!(parse_mac("AA-0B-2C-DD-0E-FF"), Ok(expect));
+        assert_eq!(parse_mac("aa0b2cdd0eff"), Ok(expect));
+        assert_eq!(parse_mac("  aa:0b:2c:dd:0e:ff \t"), Ok(expect));
+        // Refusals: truncated, over-long, junk hex, spaces, mixed
+        // separators, empty.
+        assert!(parse_mac("aa:0b:2c:dd:0e").is_err());
+        assert!(parse_mac("aa:0b:2c:dd:0e:ff:00").is_err());
+        assert!(parse_mac("aa:0b:2c:dd:0e:fg").is_err());
+        assert!(parse_mac("aa 0b 2c dd 0e ff").is_err());
+        assert!(parse_mac("aa:0b-2c:dd:0e:ff").is_err());
+        assert!(parse_mac("").is_err());
     }
 }

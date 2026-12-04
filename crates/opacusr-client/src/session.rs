@@ -149,6 +149,16 @@ pub enum Command {
     /// Terminate a host process by pid (SIGKILL / TerminateProcess).
     /// The host answers with one `ClientEvent::ProcKillResult`.
     ProcKill(u32),
+    /// Relay a Wake-on-LAN magic packet through the host (proto v17):
+    /// the host broadcasts it on ITS LAN — the way to wake a sleeping
+    /// machine sitting next to an awake one. The host answers with one
+    /// `ClientEvent::WolResult` (desktop hosts; mobile/view-only answer
+    /// `ok = false`).
+    WolSend {
+        mac: String,
+        port: u16,
+        bcast: Option<String>,
+    },
     Disconnect,
 }
 
@@ -333,6 +343,13 @@ pub enum ClientEvent {
     /// Host → viewer (proto v16): the outcome of a `Command::ProcKill`.
     ProcKillResult {
         pid: u32,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Host → viewer (proto v17): the outcome of a `Command::WolSend`.
+    /// `ok` = the datagrams were handed to the OS on at least one target
+    /// (best-effort: a sent broadcast is not a wake).
+    WolResult {
         ok: bool,
         error: Option<String>,
     },
@@ -1414,6 +1431,9 @@ impl SessionClient {
             Command::TermClose { id } => Message::TermClose(message::TermClose { id }),
             Command::ProcListRequest => Message::ProcListRequest,
             Command::ProcKill(pid) => Message::ProcKill(message::ProcKill { pid }),
+            Command::WolSend { mac, port, bcast } => {
+                Message::WolSend(message::WolSend { mac, port, bcast })
+            }
             Command::TunnelListen {
                 listen_port,
                 target_host,
@@ -2090,6 +2110,12 @@ impl SessionClient {
                     Message::ProcKillResult(r) => {
                         let _ = self.events.send(ClientEvent::ProcKillResult {
                             pid: r.pid,
+                            ok: r.ok,
+                            error: r.error,
+                        });
+                    }
+                    Message::WolResult(r) => {
+                        let _ = self.events.send(ClientEvent::WolResult {
                             ok: r.ok,
                             error: r.error,
                         });

@@ -201,12 +201,68 @@ fn contact_row(ui: &mut Ui, app: &mut App, c: &opacusr_client::addressbook::Cont
                 app.rename_label = c.label.clone();
                 app.rename_focused = false;
             }
+            // The Wake-on-LAN MAC editor: this device's NIC as the ⚡
+            // panel's quick-pick (the packet is broadcast by an awake
+            // agent on this device's network — a stored MAC spares the
+            // typing in every session).
+            if ui
+                .button("⚡")
+                .on_hover_text("MAC для Wake-on-LAN (панель ⚡ в сессии предложит его)")
+                .clicked()
+            {
+                if app.wol_edit_id.as_deref() == Some(c.id.as_str()) {
+                    app.wol_edit_id = None;
+                } else {
+                    app.wol_edit_id = Some(c.id.clone());
+                    app.wol_edit_mac = c.wol_mac.clone().unwrap_or_default();
+                }
+            }
             if ui.button("✖").on_hover_text("Удалить").clicked() {
                 app.book.remove(&c.id);
                 let _ = app.book.save();
             }
         });
     });
+    // Inline MAC editor (opened by the row's ⚡): save validates the
+    // spelling and normalizes to aa:bb:cc:dd:ee:ff; an empty field
+    // FORGETS the stored MAC. ✖ just closes without touching anything.
+    if app.wol_edit_id.as_deref() == Some(c.id.as_str()) {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [ui.available_width() - 64.0, 22.0],
+                egui::TextEdit::singleline(&mut app.wol_edit_mac)
+                    .hint_text("MAC машины: aa:bb:cc:dd:ee:ff (пусто = забыть)"),
+            );
+            if ui.button("💾").on_hover_text("Сохранить MAC").clicked() {
+                let raw = app.wol_edit_mac.trim().to_string();
+                let id = c.id.clone();
+                if raw.is_empty() {
+                    app.book.set_wol_mac(&id, None);
+                    app.status_message = "MAC для Wake-on-LAN забыт.".into();
+                    app.wol_edit_id = None;
+                } else if app.book.set_wol_mac(&id, Some(&raw)) {
+                    let norm = app
+                        .book
+                        .contacts()
+                        .iter()
+                        .find(|x| x.id == id)
+                        .and_then(|x| x.wol_mac.clone())
+                        .unwrap_or_default();
+                    app.status_message = format!("MAC {norm} сохранён для Wake-on-LAN.");
+                    app.wol_edit_id = None;
+                } else {
+                    app.status_is_error = true;
+                    app.status_message =
+                        "MAC выглядит неправильно — ждали aa:bb:cc:dd:ee:ff.".into();
+                }
+                let _ = app.book.save();
+            }
+            if ui.button("✖").on_hover_text("Закрыть редактор").clicked() {
+                app.wol_edit_id = None;
+            }
+        });
+        ui.add_space(2.0);
+    }
     ui.add_space(2.0);
 }
 

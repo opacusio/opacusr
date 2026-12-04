@@ -701,6 +701,15 @@ pub enum Message {
     ProcKill(ProcKill),
     /// Host → viewer: the outcome of one kill attempt.
     ProcKillResult(ProcKillResult),
+
+    // --- Wake-on-LAN relay (proto v17; appended last so bincode
+    // discriminants of every earlier variant stay stable) ---
+    /// Viewer → host: broadcast a Wake-on-LAN magic packet for [`WolSend::mac`]
+    /// on the host's network. The host answers with one [`Message::WolResult`].
+    /// Desktop hosts only — mobile hosts answer `ok = false`.
+    WolSend(WolSend),
+    /// Host → viewer: the outcome of one WoL broadcast attempt.
+    WolResult(WolResult),
 }
 
 /// Document format of a print job ([`PrintOffer`]). Drives the viewer's
@@ -853,6 +862,72 @@ pub struct ProcKillResult {
     pub ok: bool,
     /// "no such process", "refused by the OS", … when `ok = false`.
     pub error: Option<String>,
+}
+
+// --- Wake-on-LAN relay (proto v17) ----------------------------------------
+
+/// Viewer → host: relay a Wake-on-LAN magic packet
+/// ([`Message::WolSend`]). The host broadcasts it on ITS network — the
+/// packet crosses only the host's LAN, so this wakes a sleeping machine
+/// sitting next to an awake host (never "over the internet": routers do
+/// not forward layer-2 broadcast).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WolSend {
+    /// Target NIC MAC in any accepted spelling (see [`parse_mac`]) —
+    /// validated by the host before anything leaves the socket.
+    pub mac: String,
+    /// UDP destination port. `0` = the host's default (9, «discard»).
+    pub port: u16,
+    /// Optional directed-broadcast address (e.g. `192.168.1.255`) for
+    /// routed LANs where the global `255.255.255.255` does not reach the
+    /// target's subnet. `None`/empty = the global broadcast only.
+    pub bcast: Option<String>,
+}
+
+/// Host → viewer: the outcome of one [`Message::WolSend`] (proto v17).
+/// `ok = true` means the datagrams were handed to the OS on at least one
+/// target — best-effort by nature: a sent broadcast is not a guarantee
+/// the NIC woke the machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WolResult {
+    pub ok: bool,
+    /// "bad MAC address …", "all sends failed: …" when `ok = false`.
+    pub error: Option<String>,
+}
+
+/// Parse a MAC address in any of the spellings the WoL panel accepts:
+/// `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `aabbccddeeff`
+/// (case-insensitive). Returns the six bytes or a human-readable
+/// reason. Shared by the host-side sender (the packet is built from
+/// these bytes) and the viewer's address book (the stored MAC is
+/// normalized from whatever the user typed).
+pub fn parse_mac(s: &str) -> Result<[u8; 6], String> {
+    let t = s.trim();
+    let fail = || format!("bad MAC address \"{t}\" — expected aa:bb:cc:dd:ee:ff");
+    // Bare 12-hex-digit form: inject the colons so one code path
+    // parses every spelling.
+    let t = if t.len() == 12 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        t.as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        t.to_string()
+    };
+    let sep = if t.contains(':') { ':' } else { '-' };
+    let parts: Vec<&str> = t.split(sep).collect();
+    if parts.len() != 6 {
+        return Err(fail());
+    }
+    let mut bytes = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(fail());
+        }
+        bytes[i] = u8::from_str_radix(p, 16).map_err(|_| fail())?;
+    }
+    Ok(bytes)
 }
 
 impl Message {

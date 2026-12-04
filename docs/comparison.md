@@ -33,7 +33,7 @@ in polish, host-side ergonomics and enterprise niceties.
 | Session recording | ✅ | ✅ | ✅ | **shipped (v0.6.0 WIP)** — host-side opt-in MP4, viewer REC indicator |
 | Two-factor auth (TOTP) for unattended | ✅ | ✅ | ✅ | **shipped (v0.6.0 WIP)** — RFC 6238, lockout-integrated |
 | TCP tunneling / port forwarding | ✅ (VPN) | ✅ | ✅ | **shipped (v0.6.0 WIP)** — SSH-style local forwarding, loopback-safe policies |
-| Wake-on-LAN / reboot & auto-reconnect | ✅ | ✅ | ➖ | partial — **reboot & auto-reconnect shipped**: the Windows SCM service auto-starts at boot and supervises an agent child in the active console session (v0.10.0), macOS rides a LaunchAgent (RunAtLoad + KeepAlive); the agent re-registers, unattended access resumes. Honest bound: no pre-logon capture (no active console session — nothing to show). Wake-on-LAN never implemented |
+| Wake-on-LAN / reboot & auto-reconnect | ✅ | ✅ | ➖ | **shipped** — **reboot & auto-reconnect**: the Windows SCM service auto-starts at boot and supervises an agent child in the active console session (v0.10.0), macOS rides a LaunchAgent (RunAtLoad + KeepAlive); the agent re-registers, unattended access resumes; **Wake-on-LAN** (v0.19.0 WIP, proto v17): the session's ⚡ panel asks the connected host to broadcast the magic packet on ITS LAN (six 0xFF + MAC×16, three UDP repeats, optional directed-broadcast address, port 9 default); the MAC lives in the address book (⚡ editor per contact) and the panel quick-picks it. Honest bounds: the target needs Wake-on-LAN enabled in BIOS/UEFI, delivery is best-effort (a sent datagram is not a wake), routed subnets need the directed address, no pre-logon capture (no active console session — nothing to show) |
 | Privacy mode (blank host's physical screen) | ✅ | ✅ | ✅ | **shipped (v0.19.0 WIP)** — Linux/X11 per-session Xvfb, the Windows opacusr IddCx virtual-display driver, macOS v1 blanking |
 | Remote printing | ✅ | ✅ | ✅ | **shipped (v0.19.0 WIP, both halves)** — proto v12 print channel + the Windows «Microsoft Print To PDF» Local-Port printer + the CUPS backend queue |
 | Address book / saved connections | ✅ | ✅ | ✅ | **shipped (v0.6.0 WIP)** |
@@ -87,8 +87,8 @@ in polish, host-side ergonomics and enterprise niceties.
 13. ~~Auto-update channel with in-app install~~ — shipped (check-on-start since v0.4.0; the opt-in SHA-256-verified download-and-swap completed the channel; Authenticode signing is the last hardening step).
 
 As of the 2026-12 refresh every P0/P1/P2 item above has shipped, and the
-folder-drop and process/task-control leftovers closed too (both v0.19.0
-WIP). What remains from the matrix: Wake-on-LAN and the signing
+folder-drop, process/task-control and Wake-on-LAN leftovers closed too
+(all v0.19.0 WIP). What remains from the matrix is only the signing
 hardening (Authenticode for the update artifacts, TestFlight/App Store
 for iOS — both need paid signing infrastructure). Whiteboards and voice
 meetings stay deliberate non-goals.

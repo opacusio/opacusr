@@ -76,6 +76,33 @@ pub struct SessionHandle {
     /// Viewer-side filter applied to the snapshot rows (name/pid match,
     /// case-insensitive).
     pub proc_filter: String,
+    /// Wake-on-LAN relay side panel (proto v17: magic packet through
+    /// the host).
+    pub panel_wol: bool,
+    /// WoL form fields: target MAC, UDP port (empty = 9) and the
+    /// optional directed-broadcast address (empty = the global
+    /// 255.255.255.255). Scratch only — the MAC memory lives in the
+    /// address book.
+    pub wol_mac: String,
+    pub wol_port: String,
+    pub wol_bcast: String,
+    /// `true` from a WolSend until WolResult arrives (the button
+    /// disables — the host needs ~300 ms for the three repeats).
+    pub wol_requested: bool,
+    /// One-shot outcome line of the last attempt (wake or save):
+    /// (ok, text) — green/red line inside the panel.
+    pub wol_note: Option<(bool, String)>,
+    /// Address-book snapshot taken at session start: the quick-pick
+    /// («MAC из контактов») and the save-target list. The panel never
+    /// touches the live book — contacts added mid-session appear after
+    /// reconnect.
+    pub wol_contacts: Vec<opacusr_client::addressbook::Contact>,
+    /// Save-armed pair (contact id, normalized MAC) the panel set —
+    /// applied to the live address book by `App::update` (the panel has
+    /// no book access; same flag pattern as `disconnect_requested`).
+    pub wol_save_to: Option<(String, String)>,
+    /// Contact id selected in the panel's «запомнить» combo.
+    pub wol_save_pick: Option<String>,
     /// TCP tunnel side panel (SSH-style local forwarding).
     pub panel_tunnel: bool,
     /// On-screen control-keys strip (Ctrl/Alt/Shift/Win + Esc/arrows/F1
@@ -228,6 +255,15 @@ impl SessionHandle {
             proc_requested: false,
             proc_pending_kill: None,
             proc_filter: String::new(),
+            panel_wol: false,
+            wol_mac: String::new(),
+            wol_port: String::new(),
+            wol_bcast: String::new(),
+            wol_requested: false,
+            wol_note: None,
+            wol_contacts: Vec::new(),
+            wol_save_to: None,
+            wol_save_pick: None,
             panel_tunnel: false,
             panel_keys: false,
             sticky_mods: 0,
@@ -414,6 +450,11 @@ pub struct App {
     pub(crate) rename_label: String,
     /// Whether the inline rename editor already grabbed keyboard focus.
     pub(crate) rename_focused: bool,
+    /// Contact id whose Wake-on-LAN MAC is being edited inline (⚡
+    /// editor in the contacts drawer).
+    pub(crate) wol_edit_id: Option<String>,
+    /// Scratch buffer for the inline MAC editor.
+    pub(crate) wol_edit_mac: String,
     /// Unattended password shown in the host card (TeamViewer-style);
     /// cached so the keychain is not queried every frame.
     pub(crate) unattended_display: Option<String>,
@@ -564,6 +605,8 @@ impl App {
             renaming_id: None,
             rename_label: String::new(),
             rename_focused: false,
+            wol_edit_id: None,
+            wol_edit_mac: String::new(),
             unattended_display: None,
             reveal_password: false,
             cur_hist_ts: None,
@@ -1132,6 +1175,13 @@ impl App {
         self.cur_connected_at = None;
 
         self.session = Some(SessionHandle::new(cmd_tx, ui_events_rx));
+        // The WoL panel reads an address-book snapshot taken NOW (the
+        // panel never touches the live book; the meeting-code path below
+        // spawns without `self` access and starts with an empty list —
+        // free-form MAC entry still works there).
+        if let Some(s) = self.session.as_mut() {
+            s.wol_contacts = self.book.sorted_contacts();
+        }
         // A desktop screen letterboxed into a portrait phone was the
         // «маленькое окно» complaint: hold sensor-landscape for the
         // whole session (TeamViewer behavior); disconnect restores
@@ -1900,6 +1950,17 @@ impl eframe::App for App {
                         format!("pid {pid}: {}", error.unwrap_or_else(|| "ошибка".into()))
                     });
                 }
+                ClientEvent::WolResult { ok, error } => {
+                    sess.wol_requested = false;
+                    sess.wol_note = Some((
+                        ok,
+                        if ok {
+                            "пакет разослан хостом — машине может понадобиться десяток секунд на подъём".into()
+                        } else {
+                            error.unwrap_or_else(|| "хост не смог разослать пакет".into())
+                        },
+                    ));
+                }
                 ClientEvent::TunnelListening {
                     listen_port,
                     target_host,
@@ -2186,10 +2247,12 @@ impl eframe::App for App {
         // central area and hides the drawers. The history is always on
         // the main screen (it IS the main screen) — no drawer for it.
         if self.session.is_none() {
-            // Esc closes the open drawer — unless the inline rename
-            // editor is active, then Esc first cancels the rename.
+            // Esc closes the open drawer — unless an inline editor is
+            // active, then Esc first cancels it (MAC editor, rename).
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.renaming_id.is_some() {
+                if self.wol_edit_id.take().is_some() {
+                    // The MAC editor closed first.
+                } else if self.renaming_id.is_some() {
                     self.renaming_id = None;
                 } else {
                     self.close_drawers();
@@ -2212,6 +2275,25 @@ impl eframe::App for App {
         if self.session.is_some() {
             let session = self.session.as_mut().expect("checked above");
             view::session_ui(ctx, session, &mut self.config);
+            // WoL panel: «запомнить MAC» armed a (contact id, mac) pair
+            // — the live address book lives here; the outcome lands back
+            // in the panel's note line.
+            if let Some((id, mac)) = session.wol_save_to.take() {
+                let label = self
+                    .book
+                    .contacts()
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| "контакт".into());
+                let ok = self.book.set_wol_mac(&id, Some(&mac));
+                let _ = self.book.save();
+                session.wol_note = Some(if ok {
+                    (true, format!("MAC {mac} сохранён в «{label}»"))
+                } else {
+                    (false, format!("не удалось сохранить MAC в «{label}»"))
+                });
+            }
             let disconnect = std::mem::take(&mut session.disconnect_requested);
             if disconnect {
                 self.disconnect_clicked();
