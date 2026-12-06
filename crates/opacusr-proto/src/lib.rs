@@ -13,6 +13,7 @@ pub mod discovery;
 pub mod framing;
 pub mod message;
 pub mod netpick;
+pub mod proc_util;
 pub mod signal;
 
 pub use discovery::*;

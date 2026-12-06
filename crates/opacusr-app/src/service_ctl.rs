@@ -83,11 +83,13 @@ pub fn ensure_firewall_rules() {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(_) => return,
     };
-    let _ = std::process::Command::new("netsh")
+    // proc_util::command: no console window flashes over the GUI — the
+    // delete + two adds used to paint three windows at every startup.
+    let _ = opacusr_proto::proc_util::command("netsh")
         .args(["advfirewall", "firewall", "delete", "rule", "name=OpacusR"])
         .status();
     for proto in ["tcp", "udp"] {
-        let _ = std::process::Command::new("netsh")
+        let _ = opacusr_proto::proc_util::command("netsh")
             .args([
                 "advfirewall",
                 "firewall",

@@ -256,7 +256,9 @@ mod windows {
             std::env::temp_dir().join(format!("opacusr-printer-{}.ps1", std::process::id()));
         std::fs::write(&script, WINDOWS_SCRIPT)
             .with_context(|| format!("cannot write {}", script.display()))?;
-        let mut cmd = std::process::Command::new("powershell");
+        // proc_util::command: the printer actions run from the GUI —
+        // powershell must not paint its own console window.
+        let mut cmd = opacusr_proto::proc_util::command("powershell");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
             .arg("-Action")

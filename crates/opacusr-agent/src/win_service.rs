@@ -279,7 +279,9 @@ mod imp {
     pub(crate) fn ensure_firewall_rules(exe: &str) {
         // Refresh: re-adding an existing name duplicates the rule, so
         // delete ours first (a missing rule deletes "successfully").
-        let _ = std::process::Command::new("netsh")
+        // proc_util::command: no console window flashes over the GUI
+        // that runs `service install`.
+        let _ = opacusr_proto::proc_util::command("netsh")
             .args([
                 "advfirewall",
                 "firewall",
@@ -289,7 +291,7 @@ mod imp {
             ])
             .status();
         for proto in ["tcp", "udp"] {
-            let ok = std::process::Command::new("netsh")
+            let ok = opacusr_proto::proc_util::command("netsh")
                 .args([
                     "advfirewall",
                     "firewall",

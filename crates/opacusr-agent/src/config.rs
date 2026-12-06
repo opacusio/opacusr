@@ -608,7 +608,9 @@ fn windows_machine_guid() -> Option<String> {
     use std::sync::OnceLock;
     static GUID: OnceLock<Option<String>> = OnceLock::new();
     GUID.get_or_init(|| {
-        let out = std::process::Command::new("reg")
+        // proc_util::command: the GUI spawns this at agent start — no
+        // console window may flash over it.
+        let out = opacusr_proto::proc_util::command("reg")
             .args([
                 "query",
                 r"HKLM\SOFTWARE\Microsoft\Cryptography",

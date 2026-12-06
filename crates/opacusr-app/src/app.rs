@@ -713,6 +713,16 @@ impl App {
     /// watchdog that cannot be swallowed by a hidden-window edge case;
     /// closing for real also happens when the tray icon is unavailable
     /// or the user unticked the box in Настройки → Хост.
+    ///
+    /// Windows does NOT truly hide (egui #5229, fixed only in egui ≥
+    /// 0.36): after a runtime `Visible(false)` the window stops
+    /// receiving events entirely — `update()` never runs again, so
+    /// every later tray action sits in the queue undrained forever («не
+    /// восстанавливается из трея», «Выход не реагирует») and the event
+    /// loop burns a CPU core. Windows therefore MINIMIZES into the
+    /// tray: an iconic window is still visible to winit, the loop keeps
+    /// running, and `Minimized(false)` restores it. macOS delivers
+    /// events to hidden windows fine and keeps the real hide.
     #[cfg(any(windows, target_os = "macos"))]
     fn process_tray(&mut self, ctx: &Context) {
         use crate::tray::TrayAction;
@@ -721,6 +731,11 @@ impl App {
         if !self.quit_requested && ctx.input(|i| i.viewport().close_requested()) {
             if self.tray.is_some() && self.config.close_to_tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                // The #5229 split (see the doc comment): Windows
+                // minimizes, macOS hides.
+                #[cfg(windows)]
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                #[cfg(target_os = "macos")]
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.window_hidden = true;
                 self.status_message = "Свернуто в трей — OpacusR продолжает работать.".into();
@@ -748,13 +763,22 @@ impl App {
             match a {
                 TrayAction::Show => {
                     // Un-minimize first: on Windows a hidden+minimized
-                    // window ignores a bare Visible(true).
+                    // window ignores a bare Visible(true). This arm
+                    // restores BOTH tray states — the Windows iconic
+                    // window (the #5229 minimize, still "visible" to
+                    // winit, so Visible(true) is a harmless no-op there)
+                    // and the macOS hidden one.
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                     self.window_hidden = false;
                 }
                 TrayAction::Hide => {
+                    // Same #5229 split as the close-to-tray path above:
+                    // Windows minimizes, macOS hides.
+                    #[cfg(windows)]
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    #[cfg(target_os = "macos")]
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                     self.window_hidden = true;
                 }
@@ -804,7 +828,8 @@ impl App {
 
     /// Pop the window back up when a host-side consent request arrives
     /// (the user must see and answer it even if the app lives in the
-    /// tray).
+    /// tray). Restores both tray states: the Windows iconic window and
+    /// the macOS hidden one.
     #[cfg(any(windows, target_os = "macos"))]
     fn auto_show_for_consent(&mut self, ctx: &Context) {
         if self.window_hidden && self.host.as_ref().is_some_and(|h| h.consent.is_some()) {

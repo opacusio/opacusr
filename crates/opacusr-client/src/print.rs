@@ -55,7 +55,9 @@ pub fn dispatch_file(path: &Path) -> PrintOutcome {
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("powershell")
+        // proc_util::command: the viewer's print action must not paint
+        // a console window over the session.
+        let out = opacusr_proto::proc_util::command("powershell")
             .arg(format!(
                 "-NoProfile -Command Start-Process -FilePath '{}' -Verb Print",
                 path.display()
