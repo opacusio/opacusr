@@ -4,7 +4,7 @@ All notable changes to OpacusR are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 SemVer-ish (breaking protocol changes bump the minor until 1.0).
 
-## [Unreleased]
+## [0.19.0] — 2026-12-08
 
 ### Баг-репорт Windows: вспышки «белых окон» при старте и мёртвый трей — исправлены
 
