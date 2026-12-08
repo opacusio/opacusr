@@ -33,9 +33,8 @@ const CARD_W: f32 = 400.0;
 /// header — the ghost/tools were shown twice before), so the drawer
 /// buttons + version live in a right-aligned actions row above the
 /// cards. Android keeps its app bar and needs no actions row.
-pub fn home_ui(ctx: &egui::Context, app: &mut App) {
-    let mut rui = crate::root_ui(ctx);
-    egui::CentralPanel::default().show(&mut rui, |ui| {
+pub fn home_ui(rui: &mut egui::Ui, app: &mut App) {
+    egui::CentralPanel::default().show(rui, |ui| {
         #[cfg(not(target_os = "android"))]
         {
             ui.horizontal(|ui| {

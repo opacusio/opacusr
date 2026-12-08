@@ -4,7 +4,7 @@
 //! window; the connection history is NOT here anymore — it is the main
 //! window content (`crate::home`).
 
-use egui::{Color32, Context, Ui, Vec2};
+use egui::{Color32, Ui, Vec2};
 
 use crate::app::App;
 use crate::theme;
@@ -16,17 +16,16 @@ use crate::theme;
 /// The «Контакты» drawer (AnyDesk device panel) — docked to the right
 /// edge, full height, resizable. Pinned: search on top, «+ Добавить
 /// контакт» at the bottom, the device list scrolls in between.
-pub fn contacts_panel(ctx: &Context, app: &mut App) {
+pub fn contacts_panel(rui: &mut egui::Ui, app: &mut App) {
     if !app.show_contacts {
         return;
     }
-    let mut rui = crate::root_ui(ctx);
     egui::Panel::right("contacts_drawer")
         .resizable(true)
         .size_range(300.0..=520.0)
         .default_size(340.0)
         .frame(theme::drawer_frame())
-        .show(&mut rui, |ui| {
+        .show(rui, |ui| {
             if theme::drawer_header(ui, "Контакты") {
                 app.show_contacts = false;
             }

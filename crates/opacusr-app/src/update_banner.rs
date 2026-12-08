@@ -56,9 +56,10 @@ pub fn ensure_started(ctx: &egui::Context) {
 }
 
 /// Poll the background check and draw the banner once a newer release is
-/// known. Call at the start of `eframe::App::update`, before any panels,
-/// so the banner sits above the top bar.
-pub fn paint(ctx: &egui::Context) {
+/// known. Painted FIRST into the shared root Ui (see `app.rs` update) so
+/// the banner sits above the top bar and the drawers reserve space below
+/// it.
+pub fn paint(ctx: &egui::Context, rui: &mut egui::Ui) {
     if DISMISSED.load(Ordering::Relaxed) {
         return;
     }
@@ -91,8 +92,7 @@ pub fn paint(ctx: &egui::Context) {
         return;
     };
 
-    let mut rui = crate::root_ui(ctx);
-    egui::Panel::top("opacusr_update_banner").show(&mut rui, |ui| {
+    egui::Panel::top("opacusr_update_banner").show(rui, |ui| {
         ui.add_space(5.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;

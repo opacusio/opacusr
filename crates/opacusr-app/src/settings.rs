@@ -53,7 +53,7 @@ impl SettingsTab {
 /// unreachable — so on narrow screens the drawer takes the FULL width
 /// and the password question «в мобильной версии как задать пароль?»
 /// has the same answer as on the desktop.
-pub fn settings_panel(ctx: &Context, app: &mut App) {
+pub fn settings_panel(ctx: &Context, rui: &mut egui::Ui, app: &mut App) {
     if !app.show_settings {
         return;
     }
@@ -68,8 +68,7 @@ pub fn settings_panel(ctx: &Context, app: &mut App) {
             .exact_size(screen_w)
             .resizable(false)
     };
-    let mut rui = crate::root_ui(ctx);
-    panel.frame(theme::drawer_frame()).show(&mut rui, |ui| {
+    panel.frame(theme::drawer_frame()).show(rui, |ui| {
         if theme::drawer_header(ui, "Настройки") {
             app.show_settings = false;
         }

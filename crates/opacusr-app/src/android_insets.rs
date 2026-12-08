@@ -70,7 +70,7 @@ pub fn insets_px() -> (i32, i32) {
 /// the home top bar, session toolbar, settings drawer and central
 /// content all stay clear of the system bars. Skipped while immersive
 /// fullscreen hides those bars (the bars would only shrink the view).
-pub fn show_system_bar_insets(ctx: &egui::Context) {
+pub fn show_system_bar_insets(ctx: &egui::Context, rui: &mut egui::Ui) {
     if IMMERSIVE.load(Ordering::SeqCst) {
         return;
     }
@@ -79,16 +79,15 @@ pub fn show_system_bar_insets(ctx: &egui::Context) {
         return;
     }
     let ppp = ctx.pixels_per_point();
-    let mut rui = crate::root_ui(ctx);
     if status_px > 0 {
         egui::Panel::top("inset_status_bar")
             .exact_size(status_px as f32 / ppp)
-            .show(&mut rui, |_| {});
+            .show(rui, |_| {});
     }
     if nav_px > 0 {
         egui::Panel::bottom("inset_nav_bar")
             .exact_size(nav_px as f32 / ppp)
-            .show(&mut rui, |_| {});
+            .show(rui, |_| {});
     }
 }
 
@@ -114,6 +113,9 @@ mod tests {
         // bare-Context test.
         assert_eq!(super::insets_px(), (0, 0));
         let ctx = egui::Context::default();
-        super::show_system_bar_insets(&ctx);
+        // A shared root Ui like the one update() passes in; with (0, 0)
+        // insets the helper early-returns before touching any panel.
+        let mut rui = crate::root_ui(&ctx);
+        super::show_system_bar_insets(&ctx, &mut rui);
     }
 }

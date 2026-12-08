@@ -1573,12 +1573,8 @@ impl eframe::App for App {
         // theme sync would otherwise repaint the UI light on Windows
         // with a light OS theme.
         crate::theme::install_visuals_each_frame(ctx);
-        // Android: reserve the status/navigation bar areas FIRST — the
-        // NativeActivity window is edge-to-edge and the system bars
-        // otherwise render straight over the app header, hiding the
-        // «⏻ Закрыть» button and the version marker (0.11.19 report).
-        // No-op on desktop (no insets measured).
-        crate::android_insets::show_system_bar_insets(ctx);
+        // Android system-bar insets are painted into the shared root Ui
+        // below (same frame, same panel stack — see the tail of update).
         // First frame bookkeeping: the window was created hidden
         // (`with_visible(false)` in main.rs) so nothing white can flash
         // before egui paints. Apply the native dark chrome (DWM title
@@ -1618,7 +1614,6 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         crate::update_banner::ensure_started(ctx);
-        crate::update_banner::paint(ctx);
 
         // The service child (or a CLI `run`) assigns and persists the
         // host ID while this GUI shows the card. Re-read it throttled
@@ -2201,6 +2196,26 @@ impl eframe::App for App {
             }
         }
 
+        // ---- ONE shared root Ui for everything docked on the main
+        // screen — the session screen does the same in view.rs. The
+        // Android system-bar insets, the update banner, the Android
+        // app bar, the settings/contacts drawers and the home
+        // CentralPanel all stack in it and reserve space from each
+        // other, exactly like the pre-0.35 `panel.show(ctx)` path.
+        //
+        // The bug this fixes: when each of them painted through its
+        // OWN root Ui, they all shared one background layer where
+        // paint order = z-order, and the home CentralPanel — painted
+        // LAST, opaque, full viewport — overdraws everything before
+        // it. The drawers rendered UNDER the home screen: invisible
+        // AND click-inert («меню настроек не открывается», «задать
+        // пароль — ничего не происходит», «Контакты» equally dead);
+        // the update banner and, on Android, the app bar and the
+        // system-bar insets were buried the same way.
+        let mut rui = crate::root_ui(ctx);
+        crate::android_insets::show_system_bar_insets(ctx, &mut rui);
+        crate::update_banner::paint(ctx, &mut rui);
+
         // ---- Android app bar. Desktop: the egui top bar is GONE — the
         // native window title row (ghost + «OpacusR» + —/□/✕) is the
         // only header now. The old layout showed the ghost and the
@@ -2213,7 +2228,6 @@ impl eframe::App for App {
         // no native title row on a phone.
         #[cfg(target_os = "android")]
         {
-            let mut rui = crate::root_ui(ctx);
             egui::Panel::top("opacusr_top").show(&mut rui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -2266,11 +2280,14 @@ impl eframe::App for App {
         }
 
         // Docked drawers: settings (TeamViewer «Options») and contacts
-        // (AnyDesk panel) — right-edge panels, full height, one open at
-        // a time; they never float over the main screen nor escape the
-        // window. Main-screen only: a viewer session replaces the whole
-        // central area and hides the drawers. The history is always on
-        // the main screen (it IS the main screen) — no drawer for it.
+        // (AnyDesk panel) — right-edge panels, one open at a time,
+        // shown INTO the shared root Ui BEFORE the home CentralPanel so
+        // egui reserves their strip and the home content shrinks (paint
+        // order within one Ui is also z-order — home must paint LAST,
+        // not first). Main-screen only: a viewer session replaces the
+        // whole central area and hides the drawers. The history is
+        // always on the main screen (it IS the main screen) — no
+        // drawer for it.
         if self.session.is_none() {
             // Esc closes the open drawer — unless an inline editor is
             // active, then Esc first cancels it (MAC editor, rename).
@@ -2283,8 +2300,8 @@ impl eframe::App for App {
                     self.close_drawers();
                 }
             }
-            settings::settings_panel(ctx, self);
-            contacts::contacts_panel(ctx, self);
+            settings::settings_panel(ctx, &mut rui, self);
+            contacts::contacts_panel(&mut rui, self);
         }
 
         // Incoming-session consent popup: visible on the home screen and
@@ -2326,7 +2343,7 @@ impl eframe::App for App {
             return;
         }
 
-        self.home_ui(ctx);
+        self.home_ui(&mut rui);
     }
 }
 
@@ -2335,8 +2352,8 @@ impl App {
     /// compact connect card beside it («сразу окно с историей»). The
     /// old TeamViewer-style home card is gone — host options live in
     /// the settings drawer.
-    fn home_ui(&mut self, ctx: &Context) {
-        home::home_ui(ctx, self);
+    fn home_ui(&mut self, rui: &mut egui::Ui) {
+        home::home_ui(rui, self);
     }
 }
 
