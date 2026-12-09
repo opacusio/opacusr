@@ -10,7 +10,7 @@
 > 🇷🇺 Russian documentation: [README.ru.md](README.ru.md)
 
 - **License:** AGPL-3.0
-- **Status:** v0.19.0 — Windows startup fixed (no white console flashes, the tray survives closing the window), reliability-audit fixes (file-transfer size guard + incoming-offer cap, blocking work off async workers); iOS viewer (unsigned IPA), macOS ScreenCaptureKit capture + real per-app cursor shapes, Wayland multi-monitor streams + Unicode IME input, stable IDs, audited, hardened, actively developed
+- **Status:** v0.19.1 — settings and contacts drawers open again on all platforms (since the egui 0.35 migration they were painted under the home screen — one shared root Ui now), the update banner and Android app bar/system insets restored; iOS viewer (unsigned IPA), macOS ScreenCaptureKit capture + real per-app cursor shapes, Wayland multi-monitor streams + Unicode IME input, stable IDs, audited, hardened, actively developed
 - **Platforms:** Windows (DXGI/GDI), Linux (X11 / Wayland via PipeWire), macOS (CoreGraphics), Android (viewer + phone-host)
 - **Repository home:** [github.com/opacusio](https://github.com/opacusio)
 
